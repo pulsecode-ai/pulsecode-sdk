@@ -1,5 +1,12 @@
 """检索索引的公共入口：项目根解析、索引目录布局与清单。"""
 
+from openhands.sdk.retrieval.file_enum import (
+    DEFAULT_MAX_FILES,
+    MAX_FILE_BYTES,
+    CandidateFile,
+    EnumerationResult,
+    enumerate_files,
+)
 from openhands.sdk.retrieval.manifest import (
     ALGO_VERSION,
     SCHEMA_VERSION,
@@ -24,9 +31,13 @@ from openhands.sdk.retrieval.paths import (
 
 __all__ = [
     "ALGO_VERSION",
+    "DEFAULT_MAX_FILES",
+    "MAX_FILE_BYTES",
     "SCHEMA_VERSION",
+    "CandidateFile",
     "ChannelState",
     "ChannelStates",
+    "EnumerationResult",
     "IndexManifest",
     "IndexPaths",
     "IndexStats",
@@ -35,6 +46,7 @@ __all__ = [
     "RebuildAction",
     "ensure_gitignored",
     "ensure_index_dir",
+    "enumerate_files",
     "load_manifest",
     "needs_rebuild",
     "resolve_project_root",

@@ -39,12 +39,24 @@ ALLOW_UNIGNORED_ENV = "OH_RETRIEVAL_ALLOW_UNIGNORED"
 
 @dataclass(frozen=True)
 class ProjectRoot:
-    """解析出的项目根及其版本控制身份。"""
+    """解析出的项目根及其版本控制身份。
+
+    ``root`` 是索引的逻辑归属（普通仓库根、worktree 背后的主仓根，或非 Git
+    目录本身）；``workdir`` 是实际检出的工作目录，也是文件枚举的起点。
+    git / plain 模式下两者相同；worktree 模式下 ``root`` 为主仓根，而
+    ``workdir`` 指 worktree 检出目录，故枚举路径需再用 ``show-prefix`` 还原
+    到项目根视角。为向后兼容，未显式给 ``workdir`` 时回落到 ``root``。
+    """
 
     root: Path
     mode: ProjectRootMode
     git_head: str | None
     branch: str | None
+    workdir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.workdir is None:
+            object.__setattr__(self, "workdir", self.root)
 
 
 @dataclass(frozen=True)
@@ -175,15 +187,23 @@ def resolve_project_root(
         superproject = _git(workdir, "rev-parse", "--show-superproject-working-tree")
         if superproject:
             logger.debug("识别为 submodule：root=%s", top)
-            return ProjectRoot(root=top, mode="git", git_head=head, branch=branch)
+            return ProjectRoot(
+                root=top, mode="git", git_head=head, branch=branch, workdir=top
+            )
 
         if common.parent == top:
             logger.debug("识别为普通仓库：root=%s", top)
-            return ProjectRoot(root=top, mode="git", git_head=head, branch=branch)
+            return ProjectRoot(
+                root=top, mode="git", git_head=head, branch=branch, workdir=top
+            )
 
         logger.debug("识别为隔离 worktree：检出=%s 主仓根=%s", top, common.parent)
         return ProjectRoot(
-            root=common.parent, mode="worktree", git_head=head, branch=branch
+            root=common.parent,
+            mode="worktree",
+            git_head=head,
+            branch=branch,
+            workdir=workdir,
         )
 
     # 非 Git 目录：root 就是工作目录本身，但必须通过已登记 workspace 白名单，
@@ -201,7 +221,9 @@ def resolve_project_root(
             )
 
     logger.debug("识别为非 Git 目录：root=%s", workdir)
-    return ProjectRoot(root=workdir, mode="plain", git_head=None, branch=None)
+    return ProjectRoot(
+        root=workdir, mode="plain", git_head=None, branch=None, workdir=workdir
+    )
 
 
 def ensure_index_dir(project_root: ProjectRoot) -> IndexPaths:

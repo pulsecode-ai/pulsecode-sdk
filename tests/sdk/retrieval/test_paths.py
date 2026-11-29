@@ -47,6 +47,8 @@ def test_git_repository_resolves_to_repo_root(tmp_path: Path) -> None:
 
     assert root.mode == "git"
     assert root.root == repo.resolve()
+    # git 模式下 workdir 与 root 同为仓库根。
+    assert root.workdir == repo.resolve()
     assert root.git_head is not None
     assert root.branch is not None
     assert root.branch != "HEAD"
@@ -86,6 +88,8 @@ def test_worktree_resolves_to_main_repository_root(tmp_path: Path) -> None:
 
     assert root.mode == "worktree"
     assert root.root == repo.resolve()
+    # workdir 是 worktree 检出目录，不同于主仓根。
+    assert root.workdir == worktree.resolve()
     # HEAD/分支取自检出目录，即被索引内容所在的提交。
     assert root.branch == "t01-worktree"
 
@@ -99,6 +103,8 @@ def test_plain_registered_directory_is_accepted(tmp_path: Path) -> None:
 
     assert root.mode == "plain"
     assert root.root == project.resolve()
+    # plain 模式下 workdir 与 root 同为目录本身。
+    assert root.workdir == project.resolve()
     assert root.git_head is None
     assert root.branch is None
 
@@ -154,6 +160,8 @@ def test_submodule_resolves_to_its_own_toplevel(tmp_path: Path) -> None:
 
     assert root.mode == "git"
     assert root.root == submodule.resolve()
+    # submodule 检出按普通 git 处理，workdir 同为其顶层。
+    assert root.workdir == submodule.resolve()
 
 
 def test_bare_repository_is_rejected(tmp_path: Path) -> None:
