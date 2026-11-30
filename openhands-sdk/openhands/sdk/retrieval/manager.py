@@ -1,0 +1,1132 @@
+"""检索索引管理器：串联文件清单、词法、图与向量三路通道。
+
+``IndexManager`` 把各索引组件编排成一个面向调用的生命周期：
+
+- :meth:`IndexManager.open` 解析项目根、准备目录、打开全部索引；
+- :meth:`IndexManager.ensure` 在首次或版本漂移时全量建索引，否则做无内容
+  IO 的轻量快扫；
+- :meth:`IndexManager.update` 按两阶段变更检测做增量索引（T08/T12/T16/T19）；
+- :meth:`IndexManager.search` 融合词法/向量/图三路召回（RRF）；
+- :meth:`IndexManager.status` 汇报覆盖度与通道状态；
+- :meth:`IndexManager.rebuild` 在临时目录构建后整体替换，失败保留旧索引；
+- :meth:`IndexManager.cancel` 请求中止正在进行的重建。
+
+所有写操作在进程内 ``threading.RLock`` 与项目级 ``filelock``（``.index.lock``，
+30s 超时）内串行执行，避免多进程/多线程同时改写同一份索引。
+"""
+
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import Enum
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
+
+from filelock import FileLock
+
+from openhands.sdk.retrieval.chunking import DEFAULT_MAX_CHARS, Chunk, chunk_file
+from openhands.sdk.retrieval.file_enum import enumerate_files
+from openhands.sdk.retrieval.file_hash_index import (
+    ChangeKind,
+    FileChange,
+    FileHashIndex,
+    FileRecord,
+    hash_file,
+)
+from openhands.sdk.retrieval.fusion import (
+    DEFAULT_WEIGHTS,
+    FusionHit,
+    merge_sources,
+    reciprocal_rank_fusion,
+)
+from openhands.sdk.retrieval.graph import DependencyGraph, ImpactResult
+from openhands.sdk.retrieval.lexical import LexicalHit, LexicalIndex
+from openhands.sdk.retrieval.manifest import (
+    ALGO_VERSION,
+    SCHEMA_VERSION,
+    ChannelStates,
+    IndexManifest,
+    IndexStats,
+    RebuildAction,
+    load_manifest,
+    needs_rebuild,
+    write_manifest,
+)
+from openhands.sdk.retrieval.paths import (
+    GitignoreStatus,
+    IndexPaths,
+    ProjectRoot,
+    ProjectRootError,
+    ensure_gitignored,
+    ensure_index_dir,
+    resolve_project_root,
+)
+from openhands.sdk.retrieval.vector import (
+    DEFAULT_DIMENSION,
+    Embedder,
+    NullEmbedder,
+    VectorHit,
+    VectorIndex,
+    build_vector_index,
+)
+
+
+logger = logging.getLogger(__name__)
+
+LOCK_TIMEOUT_SECONDS = 30.0
+
+
+class _ThreadState(threading.local):
+    """线程本地状态：记录当前线程是否已持有文件锁。"""
+
+    depth: int = 0
+
+
+SNIPPET_SCAN_CHARS = 2000
+_REBUILD_PREFIX = "tmp-rebuild"
+_OLD_PREFIX = "old-"
+_GRAPH_FILENAME = "graph.json"
+_FILELIST_FILENAME = "filelist.db"
+_LEXICAL_FILENAME = "lexical.sqlite"
+_VECTORS_DIRNAME = "vectors"
+_MANIFEST_FILENAME = "manifest.json"
+
+# 后缀 -> 语言标识；未收录的后缀取去点的小写后缀。
+_LANGUAGES: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".vue": "vue",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".swift": "swift",
+    ".md": "markdown",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+}
+
+
+class IndexState(str, Enum):
+    """索引的对外状态。"""
+
+    READY = "ready"
+    BUILDING = "building"
+    STALE = "stale"
+    ERROR = "error"
+    ABSENT = "absent"
+
+
+@dataclass(frozen=True)
+class IndexStatus:
+    """一次状态快照；所有字段都是可序列化的基础类型。"""
+
+    workspace: str
+    project_root: str
+    mode: str
+    state: str
+    files_total: int
+    files_indexed: int
+    files_pending: int
+    files_skipped: int
+    size_bytes: int
+    schema_version: int
+    algo_version: int
+    embedding_model: str | None
+    channels: dict[str, str]
+    gitignore: str
+    updated_at: str
+    last_error: str | None
+    head_changed: bool
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """一条融合后的检索命中。"""
+
+    chunk_id: str
+    path: str
+    start_line: int
+    end_line: int
+    snippet: str
+    truncated: bool
+    sources: list[str]
+    ranks: dict[str, int]
+    score: float
+    symbol: str | None
+    language: str | None
+
+
+@dataclass(frozen=True)
+class SearchResponse:
+    """一次检索的完整响应。"""
+
+    query: str
+    mode: str
+    took_ms: int
+    results: list[SearchHit]
+    degraded: str | None
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    """一次增量更新的统计结果。"""
+
+    added: int
+    modified: int
+    deleted: int
+    touched: int
+    skipped: int
+    took_ms: int
+    affected: list[str]
+
+
+@dataclass
+class _Bundle:
+    """一组指向同一索引目录的通道实例。"""
+
+    fh: FileHashIndex
+    lexical: LexicalIndex
+    graph: DependencyGraph
+    vector: VectorIndex
+
+
+class _Cancelled(Exception):
+    """内部信号：重建被 :meth:`IndexManager.cancel` 中止。"""
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _language_of(relpath: str) -> str | None:
+    suffix = PurePosixPath(relpath).suffix.lower()
+    if not suffix:
+        return None
+    return _LANGUAGES.get(suffix, suffix.lstrip("."))
+
+
+def _read_graph(path: Path) -> DependencyGraph:
+    """从 ``graph.json`` 载入图；缺失或损坏时返回空图。"""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return DependencyGraph()
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("图索引载入失败，回退为空图：path=%s error=%s", path, exc)
+        return DependencyGraph()
+    if not isinstance(payload, dict):
+        logger.warning("图索引格式非法，回退为空图：path=%s", path)
+        return DependencyGraph()
+    try:
+        return DependencyGraph.from_dict(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("图索引结构非法，回退为空图：path=%s error=%s", path, exc)
+        return DependencyGraph()
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _dir_size(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for item in root.rglob("*"):
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+class IndexManager:
+    """三路检索索引的编排入口；请通过 :meth:`open` 构造。"""
+
+    def __init__(
+        self,
+        working_dir: Path,
+        project_root: ProjectRoot,
+        paths: IndexPaths,
+        *,
+        embedder: Embedder | None,
+        vector_backend: Literal["auto", "memory", "chroma"],
+        embedding_model: str | None,
+        embedding_dim: int | None,
+        gitignore: GitignoreStatus,
+    ) -> None:
+        self._working_dir = Path(working_dir).resolve()
+        self._project_root = project_root
+        self._paths = paths
+        self._embedder: Embedder = embedder if embedder is not None else NullEmbedder()
+        self._vector_backend: Literal["auto", "memory", "chroma"] = vector_backend
+        self._embedding_model = embedding_model
+        self._embedding_dim = embedding_dim
+        self._gitignore = gitignore
+
+        self._process_lock = threading.RLock()
+        self._tls = _ThreadState()
+        self._file_lock = FileLock(str(paths.lock), timeout=LOCK_TIMEOUT_SECONDS)
+        self._cancel_event = threading.Event()
+        self._rebuilding = False
+        self._closed = False
+        self._last_error: str | None = None
+        self._vector_pending = 0
+        self._chunk_ids_by_path: dict[str, set[str]] = {}
+        self._bundle = self._open_bundle(self._paths.root)
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    @classmethod
+    def open(
+        cls,
+        working_dir: str | Path,
+        *,
+        registered_workspaces: Sequence[str | Path] | None = None,
+        embedder: Embedder | None = None,
+        vector_backend: Literal["auto", "memory", "chroma"] = "auto",
+        embedding_model: str | None = None,
+        embedding_dim: int | None = None,
+    ) -> "IndexManager":
+        """解析项目根、准备索引布局并打开全部通道。
+
+        Raises:
+            ProjectRootError: 项目根不可解析或忽略规则无法生效。
+        """
+        project_root = resolve_project_root(
+            working_dir, registered_workspaces=registered_workspaces
+        )
+        gitignore = ensure_gitignored(project_root)
+        paths = ensure_index_dir(project_root)
+        logger.info(
+            "索引管理器打开：root=%s mode=%s backend=%s",
+            project_root.root,
+            project_root.mode,
+            vector_backend,
+        )
+        return cls(
+            Path(working_dir),
+            project_root,
+            paths,
+            embedder=embedder,
+            vector_backend=vector_backend,
+            embedding_model=embedding_model,
+            embedding_dim=embedding_dim,
+            gitignore=gitignore,
+        )
+
+    def __enter__(self) -> "IndexManager":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """关闭全部索引并释放锁；重复调用安全。"""
+        with self._process_lock:
+            if self._closed:
+                return
+            self._cancel_event.set()
+            self._close_bundle(self._bundle)
+            self._closed = True
+
+    # ------------------------------------------------------------------
+    # ensure / update
+    # ------------------------------------------------------------------
+    def ensure(self) -> IndexStatus:
+        """确保索引可用：首次/版本漂移全量重建，否则轻量快扫后返回状态。"""
+        with self._guard():
+            self._require_open()
+            manifest = load_manifest(self._paths.manifest)
+            action = needs_rebuild(
+                manifest,
+                project_root=self._project_root.root,
+                embedding_model=self._embedding_model_name(),
+                embedding_dim=self._embedding_dim_name(),
+            )
+            try:
+                if action is RebuildAction.FULL:
+                    self._reset_indexes()
+                    self._run_update(self._bundle, None, base_dir=self._paths.root)
+                elif action is RebuildAction.VECTOR_ONLY:
+                    self._reset_indexes()
+                    self._run_update(self._bundle, None, base_dir=self._paths.root)
+                elif self._probe_changes():
+                    self._run_update(self._bundle, None, base_dir=self._paths.root)
+                self._last_error = None
+            except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
+                self._last_error = str(exc)
+                logger.exception("ensure 失败：root=%s", self._project_root.root)
+            return self.status()
+
+    def update(self, changed_paths: Sequence[str] | None = None) -> UpdateResult:
+        """按增量方式更新索引。
+
+        Args:
+            changed_paths: 指定相对路径时只处理这些文件；``None`` 表示全量快扫。
+        """
+        with self._guard():
+            self._require_open()
+            try:
+                result = self._run_update(
+                    self._bundle, changed_paths, base_dir=self._paths.root
+                )
+                self._last_error = None
+                return result
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+                logger.exception("update 失败：root=%s", self._project_root.root)
+                raise
+
+    def _run_update(
+        self,
+        bundle: _Bundle,
+        changed_paths: Sequence[str] | None,
+        *,
+        base_dir: Path,
+    ) -> UpdateResult:
+        """在已持有锁的前提下执行一次增量更新。"""
+        started = time.perf_counter()
+        enumeration = enumerate_files(self._project_root)
+        candidates = enumeration.files
+        allowed: set[str] | None = None
+        if changed_paths is not None:
+            allowed = {self._normalize_relpath(relpath) for relpath in changed_paths}
+
+        changes = bundle.fh.diff(candidates, root=self._workdir)
+        if allowed is not None:
+            changes = [change for change in changes if change.relpath in allowed]
+
+        counts = {"added": 0, "modified": 0, "deleted": 0, "touched": 0, "skipped": 0}
+        applied: list[FileChange] = []
+        records: dict[str, FileRecord] = {}
+        affected: set[str] = set()
+        indexed_at = _utc_now()
+
+        for change in changes:
+            if self._rebuilding and self._cancel_event.is_set():
+                raise _Cancelled()
+
+            if change.kind is ChangeKind.SKIP:
+                counts["skipped"] += 1
+                applied.append(change)
+                continue
+            if change.kind is ChangeKind.TOUCH:
+                counts["touched"] += 1
+                applied.append(change)
+                continue
+            if change.kind is ChangeKind.DELETE:
+                self._delete_file(bundle, change.relpath)
+                counts["deleted"] += 1
+                applied.append(change)
+                continue
+
+            try:
+                text = self._read_text(change.relpath)
+            except OSError:
+                # 枚举与读取之间文件消失：降级为删除，避免残留失效记录。
+                self._delete_file(bundle, change.relpath)
+                counts["deleted"] += 1
+                applied.append(
+                    FileChange(
+                        ChangeKind.DELETE,
+                        change.relpath,
+                        change.size,
+                        change.mtime_ns,
+                    )
+                )
+                continue
+
+            chunks = chunk_file(change.relpath, text)
+            bundle.lexical.reindex_file(change.relpath, chunks)
+            bundle.graph.remove_file(change.relpath)
+            bundle.graph.add_file(change.relpath, text)
+            if self._vector_available():
+                self._upsert_vectors(bundle, change.relpath, chunks)
+
+            records[change.relpath] = FileRecord(
+                relpath=change.relpath,
+                mtime_ns=change.mtime_ns or 0,
+                size=change.size or 0,
+                sha256=self._safe_hash(change.relpath),
+                lang=_language_of(change.relpath),
+                chunk_count=len(chunks),
+                indexed_at=indexed_at,
+            )
+            applied.append(change)
+            affected.add(change.relpath)
+            if change.kind is ChangeKind.ADD:
+                counts["added"] += 1
+            else:
+                counts["modified"] += 1
+                self._extend_affected(bundle, change.relpath, affected)
+
+        bundle.fh.apply(applied, records)
+        _write_json_atomic(base_dir / _GRAPH_FILENAME, bundle.graph.to_dict())
+
+        self._write_manifest(
+            bundle, candidates_count=len(candidates), base_dir=base_dir
+        )
+        result = UpdateResult(
+            added=counts["added"],
+            modified=counts["modified"],
+            deleted=counts["deleted"],
+            touched=counts["touched"],
+            skipped=counts["skipped"],
+            took_ms=_elapsed_ms(started),
+            affected=sorted(affected),
+        )
+        logger.info(
+            "索引增量更新完成：added=%d modified=%d deleted=%d touched=%d "
+            "skipped=%d took_ms=%d",
+            result.added,
+            result.modified,
+            result.deleted,
+            result.touched,
+            result.skipped,
+            result.took_ms,
+        )
+        return result
+
+    def _delete_file(self, bundle: _Bundle, relpath: str) -> None:
+        bundle.lexical.delete_file(relpath)
+        bundle.graph.remove_file(relpath)
+        ids = self._chunk_ids_by_path.pop(relpath, None)
+        if not ids:
+            return
+        try:
+            bundle.vector.delete(sorted(ids))
+        except Exception as exc:  # noqa: BLE001 - 向量残留可被 search 过滤
+            logger.warning("向量删除失败：relpath=%s error=%s", relpath, exc)
+
+    def _upsert_vectors(
+        self, bundle: _Bundle, relpath: str, chunks: list[Chunk]
+    ) -> None:
+        if not chunks:
+            return
+        texts = [chunk.body for chunk in chunks]
+        try:
+            embeddings = self._embedder.embed(texts)
+        except Exception as exc:  # noqa: BLE001 - 嵌入失败降级不影响词法索引
+            logger.warning("嵌入失败，跳过向量写入：relpath=%s error=%s", relpath, exc)
+            self._vector_pending += len(chunks)
+            return
+        if len(embeddings) != len(chunks):
+            logger.warning(
+                "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
+                relpath,
+                len(chunks),
+                len(embeddings),
+            )
+            self._vector_pending += len(chunks)
+            return
+
+        ids = [chunk.chunk_id for chunk in chunks]
+        metadatas = [
+            {
+                "relpath": relpath,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "symbol": chunk.symbol,
+                "lang": _language_of(relpath),
+                "snippet": chunk.body[:DEFAULT_MAX_CHARS],
+                "truncated": len(chunk.body) > DEFAULT_MAX_CHARS,
+            }
+            for chunk in chunks
+        ]
+        try:
+            bundle.vector.upsert(ids, texts, metadatas, embeddings)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("向量写入失败：relpath=%s error=%s", relpath, exc)
+            self._vector_pending += len(chunks)
+            return
+        self._chunk_ids_by_path[relpath] = set(ids)
+
+    def _extend_affected(
+        self, bundle: _Bundle, relpath: str, affected: set[str]
+    ) -> None:
+        try:
+            impact: ImpactResult = bundle.graph.impact(relpath)
+        except Exception as exc:  # noqa: BLE001 - 影响域只是附加信息
+            logger.warning("影响域计算失败：relpath=%s error=%s", relpath, exc)
+            return
+        for item in (*impact.upstream, *impact.downstream):
+            affected.add(item.relpath)
+
+    def _write_manifest(
+        self, bundle: _Bundle, *, candidates_count: int, base_dir: Path
+    ) -> None:
+        manifest = load_manifest(base_dir / _MANIFEST_FILENAME)
+        if manifest is None:
+            manifest = IndexManifest.new(
+                self._project_root.root,
+                self._project_root.mode,
+                git_head=self._project_root.git_head,
+                branch=self._project_root.branch,
+                embedding_model=self._embedding_model_name(),
+                embedding_dim=self._embedding_dim_name(),
+            )
+        manifest.schema_version = SCHEMA_VERSION
+        manifest.algo_version = ALGO_VERSION
+        manifest.git_head = self._project_root.git_head
+        manifest.branch = self._project_root.branch
+        manifest.embedding_model = self._embedding_model_name()
+        manifest.embedding_dim = self._embedding_dim_name()
+        manifest.channels = ChannelStates(
+            lexical="ok",
+            graph="ok",
+            vector="ok" if self._vector_available() else "unavailable",
+        )
+        manifest.stats = IndexStats(
+            files_total=candidates_count,
+            files_indexed=bundle.fh.count(),
+            files_pending=0,
+            size_bytes=_dir_size(base_dir),
+        )
+        manifest.updated_at = _utc_now()
+        write_manifest(base_dir / _MANIFEST_FILENAME, manifest)
+
+    # ------------------------------------------------------------------
+    # search
+    # ------------------------------------------------------------------
+    def search(
+        self,
+        query: str,
+        *,
+        mode: str = "hybrid",
+        top_k: int = 10,
+        path_filter: str | None = None,
+        expand: int = 0,
+    ) -> SearchResponse:
+        """融合检索。
+
+        Args:
+            query: 查询文本；空白查询直接返回空结果。
+            mode: ``hybrid`` / ``lexical`` / ``vector`` / ``graph``。
+            top_k: 返回上限。
+            path_filter: 对 ``relpath`` 做子串过滤。
+            expand: 预留的上下文扩展跳数；本版本仅支持 ``0``。
+
+        Raises:
+            ValueError: ``mode`` 未知、``top_k`` 非正或 ``expand`` 非 0。
+        """
+        if expand != 0:
+            raise ValueError(f"本期仅支持 expand=0，收到：{expand}")
+        if mode not in ("hybrid", "lexical", "vector", "graph"):
+            raise ValueError(f"未知检索模式：{mode!r}")
+        if top_k < 1:
+            raise ValueError(f"top_k 必须为正整数：{top_k}")
+
+        started = time.perf_counter()
+        if not query or not query.strip():
+            return SearchResponse(
+                query=query,
+                mode=mode,
+                took_ms=_elapsed_ms(started),
+                results=[],
+                degraded=None,
+            )
+
+        with self._guard():
+            self._require_open()
+            rankings: dict[str, list[str]] = {}
+            lexical_hits: dict[str, LexicalHit] = {}
+            vector_meta: dict[str, dict[str, object]] = {}
+            degraded: str | None = None
+
+            if mode in ("hybrid", "lexical", "graph"):
+                hits = self._bundle.lexical.search(query, limit=top_k * 2)
+                for hit in hits:
+                    lexical_hits[hit.chunk_id] = hit
+                if lexical_hits:
+                    rankings["lexical"] = sorted(lexical_hits)
+
+            if mode in ("hybrid", "vector"):
+                vector_hits, reason = self._vector_search(query, top_k)
+                if reason is not None:
+                    degraded = reason
+                for hit in vector_hits:
+                    vector_meta.setdefault(hit.id, dict(hit.metadata))
+                if vector_hits:
+                    rankings["vector"] = sorted(vector_meta)
+
+            if mode in ("hybrid", "graph"):
+                graph_ids = self._graph_ranking(lexical_hits)
+                if graph_ids:
+                    rankings["graph"] = graph_ids
+
+            fused = reciprocal_rank_fusion(rankings)
+            sources = merge_sources(rankings)
+            results: list[SearchHit] = []
+            for fused_hit in fused:
+                hit = self._build_hit(fused_hit, sources, lexical_hits, vector_meta)
+                if hit is None:
+                    continue
+                if path_filter and path_filter not in hit.path:
+                    continue
+                results.append(hit)
+                if len(results) >= top_k:
+                    break
+
+        return SearchResponse(
+            query=query,
+            mode=mode,
+            took_ms=_elapsed_ms(started),
+            results=results,
+            degraded=degraded,
+        )
+
+    def _vector_search(
+        self, query: str, top_k: int
+    ) -> tuple[list[VectorHit], str | None]:
+        """执行向量检索；不可用时返回空结果与降级原因。"""
+        if isinstance(self._embedder, NullEmbedder):
+            return [], "vector: embedder unavailable (NullEmbedder)"
+        try:
+            embeddings = self._embedder.embed([query])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("查询向量化失败：error=%s", exc)
+            return [], "vector: query embedding failed"
+        if not embeddings or not embeddings[0]:
+            return [], "vector: empty query embedding"
+        try:
+            hits = self._bundle.vector.query(embeddings[0], top_k=top_k * 2)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("向量查询失败：error=%s", exc)
+            return [], "vector: query failed"
+        return hits, None
+
+    def _graph_ranking(self, lexical_hits: dict[str, LexicalHit]) -> list[str]:
+        """基于词法命中路径的 1 跳邻居扩展图通道排名。"""
+        by_path: dict[str, list[str]] = {}
+        symbolic_paths: set[str] = set()
+        for hit in lexical_hits.values():
+            by_path.setdefault(hit.relpath, []).append(hit.chunk_id)
+            if hit.symbol:
+                symbolic_paths.add(hit.relpath)
+        found: set[str] = set()
+        for relpath in symbolic_paths:
+            for neighbor in self._bundle.graph.neighbors(relpath):
+                found.update(by_path.get(neighbor, []))
+        return sorted(found)
+
+    def _build_hit(
+        self,
+        fused_hit: FusionHit,
+        sources: dict[str, list[str]],
+        lexical_hits: dict[str, LexicalHit],
+        vector_meta: dict[str, dict[str, object]],
+    ) -> SearchHit | None:
+        """把融合结果组装为 :class:`SearchHit`。"""
+        lexical = lexical_hits.get(fused_hit.key)
+        meta = vector_meta.get(fused_hit.key)
+        if lexical is not None:
+            relpath: str | None = lexical.relpath
+        else:
+            relpath = _as_str(meta, "relpath")
+        if not relpath:
+            return None
+
+        start_line = (
+            lexical.start_line
+            if lexical is not None
+            else _as_int(meta, "start_line", default=1)
+        )
+        end_line = (
+            lexical.end_line
+            if lexical is not None
+            else _as_int(meta, "end_line", default=start_line)
+        )
+        if lexical is not None:
+            symbol: str | None = lexical.symbol
+        else:
+            symbol = _as_str(meta, "symbol")
+        if lexical is not None:
+            snippet = lexical.body
+            truncated = len(snippet) > DEFAULT_MAX_CHARS
+            if truncated:
+                snippet = snippet[:DEFAULT_MAX_CHARS]
+        else:
+            snippet = _as_str(meta, "snippet") or ""
+            truncated = bool(meta.get("truncated")) if meta is not None else False
+            if not snippet:
+                snippet, fallback_truncated = self._read_snippet(
+                    relpath, start_line, end_line
+                )
+                truncated = truncated or fallback_truncated
+
+        return SearchHit(
+            chunk_id=fused_hit.key,
+            path=relpath,
+            start_line=start_line,
+            end_line=end_line,
+            snippet=snippet,
+            truncated=truncated,
+            sources=list(sources.get(fused_hit.key, [])),
+            ranks=dict(fused_hit.ranks),
+            score=fused_hit.score,
+            symbol=symbol,
+            language=_language_of(relpath),
+        )
+
+    def _read_snippet(
+        self, relpath: str, start_line: int, end_line: int
+    ) -> tuple[str, bool]:
+        """从磁盘读取行区间作为片段；返回 ``(片段, 是否截断)``。"""
+        try:
+            text = self._read_text(relpath)
+        except OSError:
+            return "", False
+        lines = text.splitlines()
+        start = max(1, start_line)
+        end = max(start, min(end_line, len(lines) or start))
+        body = "\n".join(lines[start - 1 : end])[:SNIPPET_SCAN_CHARS]
+        truncated = len(body) >= SNIPPET_SCAN_CHARS
+        if len(body) > DEFAULT_MAX_CHARS:
+            body = body[:DEFAULT_MAX_CHARS]
+            truncated = True
+        return body, truncated
+
+    # ------------------------------------------------------------------
+    # status / rebuild / cancel
+    # ------------------------------------------------------------------
+    def status(self) -> IndexStatus:
+        """返回当前索引的状态快照。"""
+        with self._guard():
+            self._require_open()
+            manifest = load_manifest(self._paths.manifest)
+            enumeration = enumerate_files(self._project_root)
+            records = self._bundle.fh.load()
+            indexed_in_candidates = sum(
+                1 for candidate in enumeration.files if candidate.relpath in records
+            )
+            files_pending = len(enumeration.files) - indexed_in_candidates
+            files_skipped = sum(enumeration.skipped.values())
+            head, _ = self._current_identity()
+            head_changed = (
+                manifest is not None
+                and manifest.git_head is not None
+                and head is not None
+                and manifest.git_head != head
+            )
+            if self._rebuilding:
+                state = IndexState.BUILDING.value
+            elif manifest is None:
+                state = IndexState.ABSENT.value
+            elif self._last_error is not None:
+                state = IndexState.ERROR.value
+            elif files_pending > 0:
+                state = IndexState.STALE.value
+            else:
+                state = IndexState.READY.value
+
+            return IndexStatus(
+                workspace=str(self._working_dir),
+                project_root=str(self._project_root.root),
+                mode=self._project_root.mode,
+                state=state,
+                files_total=len(enumeration.files),
+                files_indexed=self._bundle.fh.count(),
+                files_pending=max(0, files_pending),
+                files_skipped=files_skipped,
+                size_bytes=_dir_size(self._paths.root),
+                schema_version=(
+                    manifest.schema_version if manifest is not None else SCHEMA_VERSION
+                ),
+                algo_version=(
+                    manifest.algo_version if manifest is not None else ALGO_VERSION
+                ),
+                embedding_model=(
+                    manifest.embedding_model
+                    if manifest is not None
+                    else self._embedding_model_name()
+                ),
+                channels=(
+                    manifest.channels.model_dump()
+                    if manifest is not None
+                    else ChannelStates().model_dump()
+                ),
+                gitignore=self._gitignore,
+                updated_at=manifest.updated_at if manifest is not None else "",
+                last_error=self._last_error,
+                head_changed=head_changed,
+            )
+
+    def rebuild(self) -> IndexStatus:
+        """在临时目录全量重建后整体替换；失败保留旧索引。"""
+        with self._guard():
+            self._require_open()
+            tmp_root = self._paths.root / _REBUILD_PREFIX
+            tmp_bundle: _Bundle | None = None
+            self._rebuilding = True
+            self._cancel_event.clear()
+            try:
+                if tmp_root.exists():
+                    shutil.rmtree(tmp_root)
+                tmp_root.mkdir(parents=True)
+                tmp_bundle = self._open_bundle(tmp_root)
+                result = self._run_update(tmp_bundle, None, base_dir=tmp_root)
+                logger.info("临时索引构建完成：affected=%d", len(result.affected))
+            except _Cancelled:
+                logger.info("重建已取消：root=%s", self._project_root.root)
+                self._cleanup(tmp_bundle, tmp_root)
+                self._rebuilding = False
+                return self.status()
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+                logger.exception(
+                    "重建失败，保留旧索引：root=%s", self._project_root.root
+                )
+                self._cleanup(tmp_bundle, tmp_root)
+                self._rebuilding = False
+                return self.status()
+
+            self._close_bundle(tmp_bundle)
+            tmp_bundle = None
+            self._close_bundle(self._bundle)
+            try:
+                self._swap_in(tmp_root)
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+                logger.exception("索引替换失败：root=%s", self._project_root.root)
+                self._rebuilding = False
+                self._bundle = self._open_bundle(self._paths.root)
+                return self.status()
+
+            self._chunk_ids_by_path.clear()
+            self._bundle = self._open_bundle(self._paths.root)
+            self._last_error = None
+            self._rebuilding = False
+            return self.status()
+
+    def cancel(self) -> bool:
+        """请求中止正在进行的重建；无重建进行时返回 ``False``。"""
+        if not self._rebuilding:
+            return False
+        self._cancel_event.set()
+        return True
+
+    def _swap_in(self, tmp_root: Path) -> None:
+        """把临时目录中的索引条目替换到正式目录。"""
+        old_root = self._paths.root / f"{_OLD_PREFIX}{int(time.time() * 1000)}"
+        old_root.mkdir(parents=True)
+        names = (
+            _MANIFEST_FILENAME,
+            _FILELIST_FILENAME,
+            _LEXICAL_FILENAME,
+            _GRAPH_FILENAME,
+            _VECTORS_DIRNAME,
+        )
+        for name in names:
+            current = self._paths.root / name
+            if current.exists():
+                os.replace(current, old_root / name)
+        for name in names:
+            source = tmp_root / name
+            if source.exists():
+                os.replace(source, self._paths.root / name)
+        shutil.rmtree(old_root, ignore_errors=True)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def _cleanup(self, bundle: _Bundle | None, tmp_root: Path) -> None:
+        if bundle is not None:
+            self._close_bundle(bundle)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 内部工具
+    # ------------------------------------------------------------------
+    @property
+    def _workdir(self) -> Path:
+        return self._project_root.workdir or self._project_root.root
+
+    def _read_text(self, relpath: str) -> str:
+        path = self._abs_path(relpath)
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def _abs_path(self, relpath: str) -> Path:
+        return self._workdir.joinpath(*PurePosixPath(relpath).parts)
+
+    def _safe_hash(self, relpath: str) -> str:
+        try:
+            return hash_file(self._abs_path(relpath))
+        except OSError:
+            return ""
+
+    def _normalize_relpath(self, value: str | Path) -> str:
+        raw = str(value).replace("\\", "/")
+        path = Path(raw)
+        if path.is_absolute():
+            try:
+                raw = path.resolve().relative_to(self._workdir.resolve()).as_posix()
+            except ValueError as exc:
+                raise ValueError(f"路径不在项目工作目录内：{value}") from exc
+        return PurePosixPath(raw).as_posix()
+
+    def _vector_available(self) -> bool:
+        return not isinstance(self._embedder, NullEmbedder)
+
+    def _embedding_model_name(self) -> str | None:
+        if self._embedding_model is not None:
+            return self._embedding_model
+        if isinstance(self._embedder, NullEmbedder):
+            return None
+        return self._embedder.model_id or None
+
+    def _embedding_dim_name(self) -> int | None:
+        if self._embedding_dim is not None:
+            return self._embedding_dim
+        dimension = self._embedder.dimension
+        return dimension if dimension > 0 else None
+
+    def _vector_dimension(self) -> int:
+        dimension = self._embedding_dim_name()
+        return dimension if dimension else DEFAULT_DIMENSION
+
+    def _probe_changes(self) -> bool:
+        """只读 stat 的轻量快扫：是否与清单存在任何差异。"""
+        enumeration = enumerate_files(self._project_root)
+        records = self._bundle.fh.load()
+        seen: set[str] = set()
+        for candidate in enumeration.files:
+            seen.add(candidate.relpath)
+            record = records.get(candidate.relpath)
+            if (
+                record is None
+                or record.size != candidate.size
+                or record.mtime_ns != candidate.mtime_ns
+            ):
+                return True
+        return any(relpath not in seen for relpath in records)
+
+    def _current_identity(self) -> tuple[str | None, str | None]:
+        try:
+            root = resolve_project_root(self._working_dir)
+        except (ProjectRootError, OSError):
+            return None, None
+        return root.git_head, root.branch
+
+    def _open_bundle(self, base: Path) -> _Bundle:
+        return _Bundle(
+            fh=FileHashIndex.open(base / _FILELIST_FILENAME),
+            lexical=LexicalIndex.open(base / _LEXICAL_FILENAME),
+            graph=_read_graph(base / _GRAPH_FILENAME),
+            vector=build_vector_index(
+                base / _VECTORS_DIRNAME,
+                backend=self._vector_backend,
+                dimension=self._vector_dimension(),
+            ),
+        )
+
+    def _close_bundle(self, bundle: _Bundle) -> None:
+        for closer in (bundle.lexical.close, bundle.fh.close, bundle.vector.close):
+            try:
+                closer()
+            except Exception as exc:  # noqa: BLE001 - 关闭时尽力而为
+                logger.warning("关闭索引组件失败：error=%s", exc)
+
+    def _reset_indexes(self) -> None:
+        """清空索引文件并重新打开一组空通道。"""
+        self._close_bundle(self._bundle)
+        for name in (
+            _FILELIST_FILENAME,
+            _LEXICAL_FILENAME,
+            _GRAPH_FILENAME,
+            _MANIFEST_FILENAME,
+        ):
+            (self._paths.root / name).unlink(missing_ok=True)
+        shutil.rmtree(self._paths.vectors, ignore_errors=True)
+        self._paths.vectors.mkdir(parents=True, exist_ok=True)
+        self._chunk_ids_by_path.clear()
+        self._bundle = self._open_bundle(self._paths.root)
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("IndexManager 已关闭，不能再执行索引操作")
+
+    @contextmanager
+    def _guard(self) -> Iterator[None]:
+        """可重入的进程内锁 + 跨进程 ``filelock``。"""
+        with self._process_lock:
+            depth = self._tls.depth
+            acquired = False
+            if depth == 0:
+                self._file_lock.acquire()
+                acquired = True
+            self._tls.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._tls.depth = depth
+                if acquired:
+                    self._file_lock.release()
+
+
+def _as_str(meta: dict[str, object] | None, key: str) -> str | None:
+    if meta is None:
+        return None
+    value = meta.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _as_int(meta: dict[str, object] | None, key: str, *, default: int) -> int:
+    if meta is None:
+        return default
+    value = meta.get(key)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return default
+
+
+__all__ = [
+    "DEFAULT_WEIGHTS",
+    "IndexManager",
+    "IndexState",
+    "IndexStatus",
+    "SearchHit",
+    "SearchResponse",
+    "UpdateResult",
+]

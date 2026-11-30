@@ -1,0 +1,141 @@
+"""T08/T12/T16/T19 索引管理器的编排测试。"""
+
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from openhands.sdk.retrieval.manager import IndexManager
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "--no-pager", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"git {' '.join(args)} 失败：{result.stderr}"
+    return result.stdout.strip()
+
+
+def _init_repo(path: Path) -> Path:
+    """初始化含 3 个源文件与一次提交的 Git 仓库。
+
+    ``.git/info/exclude`` 预先排除 ``/.gitignore`` 与索引目录，使
+    ``ensure_gitignored`` 新建的 ``.gitignore`` 不会被枚举为候选文件。
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init")
+    _git(path, "config", "user.email", "p5a@example.com")
+    _git(path, "config", "user.name", "P5A")
+    _git(path, "config", "commit.gpgsign", "false")
+    exclude = path / ".git" / "info" / "exclude"
+    exclude.write_text("/.gitignore\n/.pulsecode/\n", encoding="utf-8")
+    (path / "alpha.py").write_text(
+        '"""Alpha module."""\n\n\ndef alpha_function() -> str:\n'
+        '    return "alphaneedle"\n',
+        encoding="utf-8",
+    )
+    (path / "beta.py").write_text(
+        '"""Beta module."""\n\n\ndef beta_function() -> str:\n'
+        '    return "betaneedle"\n',
+        encoding="utf-8",
+    )
+    (path / "gamma.md").write_text("# Gamma\n\ngammaneedle\n", encoding="utf-8")
+    _git(path, "add", "alpha.py", "beta.py", "gamma.md")
+    _git(path, "commit", "-m", "init")
+    return path
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    return _init_repo(tmp_path / "repo")
+
+
+@pytest.fixture
+def manager(repo: Path) -> Iterator[IndexManager]:
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
+def test_first_ensure_builds_index(manager: IndexManager) -> None:
+    """首次 ensure 全量建索引，状态 ready 且覆盖 3 个文件。"""
+    status = manager.ensure()
+
+    assert status.state == "ready"
+    assert status.project_root.endswith("repo")
+    assert status.files_indexed == 3
+    assert status.files_total == 3
+    assert status.files_pending == 0
+    assert status.embedding_model is None
+    assert status.channels["lexical"] == "ok"
+    assert status.channels["vector"] == "unavailable"
+
+
+def test_second_ensure_does_not_reindex(manager: IndexManager) -> None:
+    """内容未变时再次 ensure 不重算，显式 update 全为 0。"""
+    first = manager.ensure()
+    second = manager.ensure()
+
+    assert second.updated_at == first.updated_at
+    result = manager.update()
+    assert result.added == 0
+    assert result.modified == 0
+    assert result.deleted == 0
+    assert result.touched == 0
+
+
+def test_update_single_changed_file(manager: IndexManager, repo: Path) -> None:
+    """修改一个文件按 changed_paths 增量更新，affected 含该文件。"""
+    manager.ensure()
+    target = repo / "alpha.py"
+    target.write_text(
+        '"""Alpha module."""\n\n\ndef alpha_function() -> str:\n'
+        '    return "alphaneedle changed"\n',
+        encoding="utf-8",
+    )
+
+    result = manager.update(changed_paths=["alpha.py"])
+
+    assert result.modified == 1
+    assert result.added == 0
+    assert "alpha.py" in result.affected
+
+
+def test_update_deleted_file_stops_matching(manager: IndexManager, repo: Path) -> None:
+    """删除文件后 update 计 deleted，词法通道不再命中其内容。"""
+    manager.ensure()
+    (repo / "beta.py").unlink()
+
+    result = manager.update()
+    response = manager.search("betaneedle")
+
+    assert result.deleted == 1
+    assert response.results == []
+
+
+def test_search_returns_lexical_hit(manager: IndexManager) -> None:
+    """检索关键词返回命中，且来源含 lexical 通道。"""
+    manager.ensure()
+
+    response = manager.search("alphaneedle")
+
+    assert response.results
+    assert all("lexical" in hit.sources for hit in response.results)
+    assert response.degraded is not None
+
+
+def test_search_blank_query_returns_empty(manager: IndexManager) -> None:
+    """空白查询返回空结果且不抛异常。"""
+    manager.ensure()
+
+    response = manager.search("   ")
+
+    assert response.results == []
+    assert response.degraded is None
