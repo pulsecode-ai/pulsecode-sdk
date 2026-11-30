@@ -309,7 +309,9 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
         _ensure_server_tmux_tmpdir()
     )
     # Stale-session cleanup below queries tmux before any terminal exists.
-    locale_override = ensure_utf8_locale() if os.name == "posix" else None
+    locale_override: tuple[str, str | None] | None = (
+        ensure_utf8_locale() if os.name == "posix" else None
+    )
     secret_resolution: local_secret_resolution | None = None
     try:
         # Clean up stale tmux sessions from previous server runs
