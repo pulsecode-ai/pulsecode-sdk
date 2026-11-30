@@ -91,12 +91,14 @@ def get_plan_headers() -> str:
 def register_planning_tools() -> None:
     """Register the planning agent tools."""
     # Tools are now automatically registered when imported
+    from openhands.tools.code_search import CodeSearchTool  # noqa: F401
     from openhands.tools.glob import GlobTool  # noqa: F401
     from openhands.tools.grep import GrepTool  # noqa: F401
     from openhands.tools.planning_file_editor import (
         PlanningFileEditorTool,  # noqa: F401
     )
 
+    logger.debug("Tool: CodeSearchTool registered.")
     logger.debug("Tool: GlobTool registered.")
     logger.debug("Tool: GrepTool registered.")
     logger.debug("Tool: PlanningFileEditorTool registered.")
@@ -117,6 +119,7 @@ def get_planning_tools(plan_path: str | None = None) -> list[Tool]:
     register_planning_tools()
 
     # Import tools to access their name attributes
+    from openhands.tools.code_search import CodeSearchTool
     from openhands.tools.glob import GlobTool
     from openhands.tools.grep import GrepTool
     from openhands.tools.planning_file_editor import PlanningFileEditorTool
@@ -127,6 +130,7 @@ def get_planning_tools(plan_path: str | None = None) -> list[Tool]:
         planning_tool_params["plan_path"] = plan_path
 
     return [
+        Tool(name=CodeSearchTool.name),
         Tool(name=GlobTool.name),
         Tool(name=GrepTool.name),
         Tool(name=PlanningFileEditorTool.name, params=planning_tool_params),

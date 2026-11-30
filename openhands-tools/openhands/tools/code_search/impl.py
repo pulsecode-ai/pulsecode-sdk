@@ -1,0 +1,201 @@
+"""Executor for the ``code_search`` tool."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+from openhands.sdk.logger import get_logger
+from openhands.sdk.tool import ToolExecutor
+from openhands.tools.code_search.definition import (
+    CodeSearchAction,
+    CodeSearchObservation,
+)
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.conversation import LocalConversation
+    from openhands.sdk.retrieval.manager import IndexStatus, SearchResponse
+
+
+logger = get_logger(__name__)
+
+
+class IndexManagerLike(Protocol):
+    """The subset of ``IndexManager`` used by the tool."""
+
+    def search(
+        self,
+        query: str,
+        *,
+        mode: str = "hybrid",
+        top_k: int = 10,
+        path_filter: str | None = None,
+        expand: int = 0,
+    ) -> SearchResponse: ...
+
+    def status(self) -> IndexStatus: ...
+
+    def rebuild(self) -> IndexStatus: ...
+
+
+type ManagerFactory = Callable[[str], IndexManagerLike]
+
+
+def _open_manager(working_dir: str) -> IndexManagerLike:
+    """Open the real index manager lazily so tool registration stays cheap."""
+    from openhands.sdk.retrieval.manager import IndexManager
+
+    return IndexManager.open(working_dir)
+
+
+class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
+    """Query the workspace retrieval index for search/status/rebuild."""
+
+    def __init__(
+        self,
+        working_dir: str | Path | None,
+        *,
+        manager_factory: ManagerFactory | None = None,
+    ) -> None:
+        """Initialize the executor.
+
+        Args:
+            working_dir: Workspace directory the index belongs to. ``None``
+                means no workspace is available and every call reports an error.
+            manager_factory: Override for tests; defaults to ``IndexManager.open``.
+        """
+        self.working_dir: Path | None = (
+            Path(working_dir).resolve() if working_dir else None
+        )
+        self._manager_factory = manager_factory or _open_manager
+        self._manager: IndexManagerLike | None = None
+        self._manager_lock = threading.Lock()
+
+    def _get_manager(self) -> IndexManagerLike:
+        """Return the cached manager, opening it on first use."""
+        manager = self._manager
+        if manager is not None:
+            return manager
+        with self._manager_lock:
+            if self._manager is None:
+                assert self.working_dir is not None
+                self._manager = self._manager_factory(str(self.working_dir))
+            return self._manager
+
+    def __call__(
+        self,
+        action: CodeSearchAction,
+        conversation: LocalConversation | None = None,  # noqa: ARG002
+    ) -> CodeSearchObservation:
+        started = time.perf_counter()
+        hits = 0
+        try:
+            if self.working_dir is None:
+                return self._error(
+                    "code_search 不可用：未提供工作目录"
+                    "（workspace.working_dir 缺失）。",
+                    action.action,
+                )
+            if not self.working_dir.is_dir():
+                return self._error(
+                    f"code_search 不可用：工作目录不存在或不是目录：{self.working_dir}",
+                    action.action,
+                )
+
+            if action.action == "search":
+                if not action.query or not action.query.strip():
+                    return self._error("search 需要非空的 query 参数。", action.action)
+                response = self._get_manager().search(
+                    action.query,
+                    mode=action.mode,
+                    top_k=action.top_k,
+                    path_filter=action.path_filter,
+                )
+                hits = len(response.results)
+                text = self._render_search(response)
+            elif action.action == "rebuild":
+                status = self._get_manager().rebuild()
+                text = "重建完成。\n" + self._render_status(status)
+            else:
+                text = self._render_status(self._get_manager().status())
+
+            return CodeSearchObservation.from_text(
+                text=text,
+                action=action.action,
+                results_count=hits,
+            )
+        except Exception as e:
+            logger.warning("code_search %s failed: %s", action.action, e)
+            return self._error(
+                f"code_search {action.action} 执行失败：{e}", action.action
+            )
+        finally:
+            logger.info(
+                "code_search action=%s took_ms=%d hits=%d",
+                action.action,
+                int((time.perf_counter() - started) * 1000),
+                hits,
+            )
+
+    @staticmethod
+    def _error(text: str, action: str) -> CodeSearchObservation:
+        return CodeSearchObservation.from_text(
+            text=text,
+            is_error=True,
+            action=action,
+        )
+
+    @staticmethod
+    def _render_search(response: SearchResponse) -> str:
+        lines = [
+            f'检索 "{response.query}"：mode={response.mode}，'
+            f"命中 {len(response.results)} 条，耗时 {response.took_ms}ms"
+        ]
+        if response.degraded:
+            lines.append(f"降级原因：{response.degraded}")
+        if not response.results:
+            lines.append("未命中（可尝试 rebuild）")
+            return "\n".join(lines)
+
+        for hit in response.results:
+            sources = ",".join(hit.sources) if hit.sources else "none"
+            lines.append(
+                f"{hit.path}:{hit.start_line}-{hit.end_line} "
+                f"(score={hit.score:.4f}, sources={sources})"
+            )
+            if hit.snippet:
+                lines.append(hit.snippet)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _render_status(status: IndexStatus) -> str:
+        channels = (
+            ", ".join(f"{name}:{state}" for name, state in status.channels.items())
+            or "none"
+        )
+        lines = [
+            f"索引状态：state={status.state}",
+            f"工作区：{status.workspace}（project_root={status.project_root}）",
+            (
+                f"文件：files_total={status.files_total} "
+                f"files_indexed={status.files_indexed} "
+                f"files_pending={status.files_pending} "
+                f"files_skipped={status.files_skipped}"
+            ),
+            f"模式：mode={status.mode} size_bytes={status.size_bytes}",
+            (
+                f"版本：schema_version={status.schema_version} "
+                f"algo_version={status.algo_version}"
+            ),
+            f"embedding_model={status.embedding_model or 'none'}",
+            f"channels={channels}",
+            f"gitignore={status.gitignore}",
+            f"updated_at={status.updated_at or '（尚无）'}",
+            f"head_changed={status.head_changed}",
+            f"last_error={status.last_error or 'none'}",
+        ]
+        return "\n".join(lines)
