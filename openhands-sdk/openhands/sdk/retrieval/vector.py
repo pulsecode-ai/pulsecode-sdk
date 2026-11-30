@@ -3,27 +3,45 @@
 本模块定义检索索引的向量通道抽象：
 
 - ``Embedder``：把文本批量转换为向量的协议；``NullEmbedder`` 是空实现，
-  用于未配置嵌入模型时的降级。
+  用于未配置嵌入模型时的降级；``LLMEmbedder`` 是 OpenAI 兼容 ``/embeddings``
+  接口的真实客户端（默认 bge-m3）。
 - ``VectorIndex``：按 ``id`` 增删查的向量后端协议。
   - ``InMemoryVectorIndex``：纯 Python 的余弦相似度实现，供测试与无依赖降级。
   - ``ChromaVectorIndex``：基于 ``chromadb.PersistentClient`` 的持久化实现，
     采用延迟导入，仅在真正使用时才要求安装 ``chromadb``。
 
-本模块只依赖标准库。所有 IO 异常向上抛出，由调用方决定是否降级；唯一例外是
-``build_vector_index(backend="auto")`` 在 Chroma 不可用时回退到内存实现。
+除 ``LLMEmbedder`` 依赖 ``httpx`` 外，本模块只依赖标准库。所有 IO 异常向上
+抛出，由调用方决定是否降级；唯一例外是 ``build_vector_index(backend="auto")``
+在 Chroma 不可用时回退到内存实现。
 """
 
 import importlib
+import logging
 import math
+import os
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import httpx
+
 
 DEFAULT_COLLECTION = "code_chunks_v1"
 DEFAULT_DIMENSION = 1024
 DEFAULT_UPSERT_BATCH_SIZE = 200
+
+DEFAULT_EMBEDDING_BASE_URL = "https://api.siliconflow.cn/v1"
+DEFAULT_EMBEDDING_MODEL = "bge-m3"
+DEFAULT_EMBEDDING_DIM = 1024
+DEFAULT_EMBED_BATCH = 32
+DEFAULT_EMBED_TIMEOUT = 30.0
+DEFAULT_EMBED_RETRIES = 3
+
+EMBEDDING_API_KEY_ENV = "SILICONFLOW_API_KEY"
+
+logger = logging.getLogger(__name__)
 
 
 class Embedder(Protocol):
@@ -401,3 +419,189 @@ def build_vector_index(
         return InMemoryVectorIndex()
 
     raise ValueError(f"unknown vector backend: {backend!r}")
+
+
+class EmbeddingError(RuntimeError):
+    """嵌入请求失败：密钥缺失、传输异常、响应非法或维度不符。"""
+
+
+class LLMEmbedder:
+    """OpenAI 兼容 ``/embeddings`` 接口的文本嵌入客户端。
+
+    默认指向 SiliconFlow 的 bge-m3（1024 维），按 ``batch_size`` 分批请求；
+    超时、429 与 5xx 采用指数退避重试，其余 4xx 直接失败。密钥优先取显式
+    ``api_key``，其次读环境变量 ``SILICONFLOW_API_KEY``；错误消息和日志都
+    不得包含密钥或原文。
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_EMBEDDING_MODEL,
+        base_url: str = DEFAULT_EMBEDDING_BASE_URL,
+        api_key: str | None = None,
+        dimension: int = DEFAULT_EMBEDDING_DIM,
+        batch_size: int = DEFAULT_EMBED_BATCH,
+        timeout: float = DEFAULT_EMBED_TIMEOUT,
+        max_retries: int = DEFAULT_EMBED_RETRIES,
+        client: httpx.Client | None = None,
+    ) -> None:
+        if dimension <= 0:
+            raise ValueError(f"dimension must be positive: {dimension}")
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive: {batch_size}")
+        if timeout <= 0:
+            raise ValueError(f"timeout must be positive: {timeout}")
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be non-negative: {max_retries}")
+
+        resolved_key = api_key or os.environ.get(EMBEDDING_API_KEY_ENV)
+        if not resolved_key:
+            raise EmbeddingError(
+                "embedding API key is missing: pass api_key or set "
+                f"{EMBEDDING_API_KEY_ENV}"
+            )
+
+        self._model = model
+        self._base_url = base_url.rstrip("/")
+        self._api_key = resolved_key
+        self._dimension = dimension
+        self._batch_size = batch_size
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._owns_client = client is None
+        self._client = client if client is not None else httpx.Client(timeout=timeout)
+
+    @property
+    def model_id(self) -> str:
+        return self._model
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        items = list(texts)
+        vectors: list[list[float]] = []
+        for start in range(0, len(items), self._batch_size):
+            batch = items[start : start + self._batch_size]
+            vectors.extend(self._embed_batch(batch))
+        return vectors
+
+    def close(self) -> None:
+        """释放内部创建的 HTTP 客户端；注入的客户端由调用方负责关闭。"""
+        if self._owns_client and not self._client.is_closed:
+            self._client.close()
+
+    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        url = f"{self._base_url}/embeddings"
+        payload: dict[str, object] = {"model": self._model, "input": batch}
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        last_status: int | None = None
+
+        for attempt in range(self._max_retries + 1):
+            started = time.monotonic()
+            try:
+                response = self._client.post(
+                    url, json=payload, headers=headers, timeout=self._timeout
+                )
+            except httpx.TimeoutException as exc:
+                logger.warning(
+                    "embedding request timed out: batch=%d attempt=%d elapsed=%.3fs",
+                    len(batch),
+                    attempt + 1,
+                    time.monotonic() - started,
+                )
+                if attempt < self._max_retries:
+                    self._sleep_backoff(attempt)
+                    continue
+                raise EmbeddingError(
+                    f"embedding request timed out after {attempt + 1} attempts"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise EmbeddingError(
+                    f"embedding transport error: {type(exc).__name__}"
+                ) from exc
+
+            status = response.status_code
+            elapsed = time.monotonic() - started
+            if status == 429 or status >= 500:
+                last_status = status
+                logger.warning(
+                    "embedding request retryable failure: batch=%d status=%d "
+                    "attempt=%d elapsed=%.3fs",
+                    len(batch),
+                    status,
+                    attempt + 1,
+                    elapsed,
+                )
+                if attempt < self._max_retries:
+                    self._sleep_backoff(attempt)
+                    continue
+                break
+
+            if status >= 400:
+                raise EmbeddingError(
+                    f"embedding request rejected: status={status} "
+                    f"reason={response.reason_phrase[:200]}"
+                )
+
+            return self._parse_response(
+                response, expected=len(batch), status=status, elapsed=elapsed
+            )
+
+        raise EmbeddingError(
+            "embedding request failed with status "
+            f"{last_status} after {self._max_retries + 1} attempts"
+        )
+
+    def _parse_response(
+        self,
+        response: httpx.Response,
+        *,
+        expected: int,
+        status: int,
+        elapsed: float,
+    ) -> list[list[float]]:
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise EmbeddingError(
+                f"embedding response is not valid JSON: status={status}"
+            ) from exc
+
+        if not isinstance(body, dict):
+            raise EmbeddingError("embedding response is not a JSON object")
+        data = body.get("data")
+        if not isinstance(data, list):
+            raise EmbeddingError("embedding response is missing 'data' list")
+        if len(data) != expected:
+            raise EmbeddingError(
+                f"embedding count mismatch: expected {expected}, got {len(data)}"
+            )
+
+        vectors: list[list[float]] = []
+        for item in data:
+            embedding = item.get("embedding") if isinstance(item, dict) else None
+            if not isinstance(embedding, list):
+                raise EmbeddingError(
+                    "embedding response item is missing 'embedding' list"
+                )
+            if len(embedding) != self._dimension:
+                raise EmbeddingError(
+                    "embedding dimension mismatch: "
+                    f"expected {self._dimension}, got {len(embedding)}"
+                )
+            vectors.append([float(value) for value in embedding])
+
+        logger.info(
+            "embedding batch succeeded: batch=%d status=%d elapsed=%.3fs",
+            expected,
+            status,
+            elapsed,
+        )
+        return vectors
+
+    @staticmethod
+    def _sleep_backoff(attempt: int) -> None:
+        time.sleep(0.5 * 2**attempt)

@@ -1,13 +1,17 @@
-"""T17/T18/T19 向量索引骨架、内存后端与 Chroma 降级的测试。"""
+"""T17/T18/T19 向量索引骨架、内存后端、Chroma 降级与 LLMEmbedder 的测试。"""
 
 import importlib.util
+import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from openhands.sdk.retrieval.vector import (
     ChromaUnavailable,
+    EmbeddingError,
     InMemoryVectorIndex,
+    LLMEmbedder,
     VectorHit,
     build_vector_index,
 )
@@ -114,3 +118,108 @@ def test_build_vector_index_auto_falls_back_without_chromadb(
 
     assert isinstance(index, InMemoryVectorIndex)
     assert index.count() == 0
+
+
+def test_llm_embedder_embeds_two_texts() -> None:
+    """正常返回 2 条 1024 维向量，顺序与入参一致。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer test-key"
+        assert json.loads(request.content) == {"model": "bge-m3", "input": ["a", "b"]}
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"embedding": [0.1] * 1024},
+                    {"embedding": [0.2] * 1024},
+                ]
+            },
+        )
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    vectors = embedder.embed(["a", "b"])
+
+    assert len(vectors) == 2
+    assert all(len(vector) == 1024 for vector in vectors)
+    assert vectors[0][0] == pytest.approx(0.1)
+    assert vectors[1][0] == pytest.approx(0.2)
+    assert embedder.model_id == "bge-m3"
+    assert embedder.dimension == 1024
+
+
+def test_llm_embedder_splits_into_batches() -> None:
+    """batch_size=2 时 5 条文本拆成 3 次请求（2/2/1）。"""
+    batches: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content)["input"]
+        batches.append(inputs)
+        return httpx.Response(
+            200,
+            json={"data": [{"embedding": [0.0] * 1024} for _ in inputs]},
+        )
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        batch_size=2,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    vectors = embedder.embed(["a", "b", "c", "d", "e"])
+
+    assert len(vectors) == 5
+    assert len(batches) == 3
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+
+
+def test_llm_embedder_dimension_mismatch_raises() -> None:
+    """返回 512 维而非 1024 维时抛 EmbeddingError 并含期望/实际维度。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"embedding": [0.0] * 512}]})
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(EmbeddingError, match=r"expected 1024, got 512"):
+        embedder.embed(["a"])
+
+
+def test_llm_embedder_retries_server_errors_then_succeeds() -> None:
+    """前两次 500 触发退避重试，第三次 200 后成功。"""
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            return httpx.Response(500, json={"error": "boom"})
+        return httpx.Response(200, json={"data": [{"embedding": [0.0] * 1024}]})
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    vectors = embedder.embed(["a"])
+
+    assert attempts["count"] == 3
+    assert len(vectors) == 1
+    assert len(vectors[0]) == 1024
+
+
+def test_llm_embedder_missing_api_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """清空 env 且不传 api_key 时构造抛 EmbeddingError，消息不含密钥片段。"""
+    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        LLMEmbedder(api_key=None)
+
+    message = str(exc_info.value)
+    assert "Bearer" not in message
+    assert "sk-" not in message
