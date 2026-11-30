@@ -1,0 +1,370 @@
+"""检索索引的服务器侧封装。
+
+索引的打开、查询与重建都是阻塞调用（文件遍历、SQLite、embedding 请求），
+这里统一交给一个两线程的执行器，事件循环只等待结果；同一个项目根只保留
+一个 :class:`IndexManager`，避免重复打开同一份索引文件。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict
+from threading import Lock
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
+
+from openhands.sdk.errors import Conflict, Invalid, NotSupported, OperationFailed
+from openhands.sdk.retrieval import (
+    IndexManager,
+    IndexStatus,
+    ProjectRootError,
+    SearchResponse,
+    resolve_project_root,
+)
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.retrieval import ImpactResult
+
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+SearchMode = Literal["hybrid", "lexical", "vector", "graph"]
+
+# 重建被受理后到后台线程真正开始构建之间的状态。
+BUILDING_STATE = "building"
+
+_NOT_READY_STATES = frozenset({"absent"})
+
+
+@runtime_checkable
+class _ImpactProvider(Protocol):
+    """``IndexManager`` 上可选的影响域查询能力。"""
+
+    def impact(self, path: str) -> ImpactResult: ...
+
+
+def _project_root_error(exc: ProjectRootError) -> Exception:
+    """把 SDK 的项目根错误码映射为 REST 错误类别。"""
+    message = str(exc)
+    if exc.code == "INVALID_WORKSPACE":
+        return Invalid({"code": "INVALID_WORKSPACE", "message": message})
+    if exc.code in ("NEEDS_PROJECT_DIR", "BARE_REPO"):
+        return Conflict({"code": "NEEDS_PROJECT_DIR", "message": message})
+    return OperationFailed({"code": "INDEX_IO_ERROR", "message": "索引目录准备失败"})
+
+
+def _io_error(exc: BaseException) -> OperationFailed:
+    logger.error("索引 I/O 失败：error=%s", exc)
+    return OperationFailed({"code": "INDEX_IO_ERROR", "message": "索引读写失败"})
+
+
+class IndexService:
+    """按项目根缓存管理器，并把阻塞的索引操作放到专用线程池。"""
+
+    def __init__(self, *, max_workers: int = 2) -> None:
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="retrieval-index"
+        )
+        self._lock = Lock()
+        self._managers: dict[str, IndexManager] = {}
+        self._opening: dict[str, Lock] = {}
+        self._rebuild_jobs: dict[str, Future[None]] = {}
+        self._ready_roots: set[str] = set()
+
+    def close(self) -> None:
+        """关闭全部缓存的管理器与线程池；重复调用安全。"""
+        with self._lock:
+            managers = list(self._managers.values())
+            self._managers.clear()
+            self._ready_roots.clear()
+        for manager in managers:
+            manager.close()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    # ------------------------------------------------------------------
+    # 对外方法：全部在专用线程池中执行
+    # ------------------------------------------------------------------
+    async def status(
+        self, workspace: str, *, registered: Sequence[str] | None = None
+    ) -> IndexStatus:
+        return await self._run(lambda: self._status(workspace, registered))
+
+    async def ensure(
+        self,
+        workspace: str,
+        *,
+        force: bool = False,
+        registered: Sequence[str] | None = None,
+    ) -> IndexStatus:
+        return await self._run(lambda: self._ensure(workspace, force, registered))
+
+    async def search(
+        self,
+        workspace: str,
+        query: str,
+        *,
+        mode: SearchMode = "hybrid",
+        top_k: int = 10,
+        path_filter: str | None = None,
+        expand: int = 0,
+        registered: Sequence[str] | None = None,
+    ) -> SearchResponse:
+        return await self._run(
+            lambda: self._search(
+                workspace,
+                query,
+                mode=mode,
+                top_k=top_k,
+                path_filter=path_filter,
+                expand=expand,
+                registered=registered,
+            )
+        )
+
+    async def rebuild(
+        self,
+        workspace: str,
+        *,
+        cancel_if_running: bool = False,
+        registered: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._run(
+            lambda: self._submit_rebuild(workspace, cancel_if_running, registered)
+        )
+
+    async def cancel_rebuild(
+        self, workspace: str, *, registered: Sequence[str] | None = None
+    ) -> dict[str, bool]:
+        return await self._run(lambda: self._cancel_rebuild(workspace, registered))
+
+    async def impact(
+        self,
+        workspace: str,
+        path: str,
+        *,
+        registered: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._run(lambda: self._impact(workspace, path, registered))
+
+    # ------------------------------------------------------------------
+    # 同步实现（只在执行器线程中运行）
+    # ------------------------------------------------------------------
+    def _status(self, workspace: str, registered: Sequence[str] | None) -> IndexStatus:
+        root, manager = self._manager_for(workspace, registered)
+        result = manager.status()
+        self._mark_ready(root, result)
+        return result
+
+    def _ensure(
+        self, workspace: str, force: bool, registered: Sequence[str] | None
+    ) -> IndexStatus:
+        root, manager = self._manager_for(workspace, registered)
+        try:
+            result = manager.rebuild() if force else manager.ensure()
+        except OSError as exc:
+            raise _io_error(exc) from exc
+        self._mark_ready(root, result)
+        return result
+
+    def _search(
+        self,
+        workspace: str,
+        query: str,
+        *,
+        mode: SearchMode,
+        top_k: int,
+        path_filter: str | None,
+        expand: int,
+        registered: Sequence[str] | None,
+    ) -> SearchResponse:
+        root, manager = self._manager_for(workspace, registered)
+        with self._lock:
+            ready = root in self._ready_roots
+        if not ready:
+            state = manager.status().state
+            if state in _NOT_READY_STATES:
+                raise Conflict(
+                    {
+                        "code": "INDEX_NOT_READY",
+                        "message": "索引尚未建立，请先调用 ensure",
+                    }
+                )
+            with self._lock:
+                self._ready_roots.add(root)
+        try:
+            return manager.search(
+                query,
+                mode=mode,
+                top_k=top_k,
+                path_filter=path_filter,
+                expand=expand,
+            )
+        except OSError as exc:
+            raise _io_error(exc) from exc
+
+    def _submit_rebuild(
+        self,
+        workspace: str,
+        cancel_if_running: bool,
+        registered: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        root, manager = self._manager_for(workspace, registered)
+        with self._lock:
+            previous = self._rebuild_jobs.get(root)
+        if previous is not None and not previous.done():
+            if not cancel_if_running:
+                raise Conflict(
+                    {
+                        "code": "REBUILD_IN_PROGRESS",
+                        "message": "该工作区正在重建索引",
+                    }
+                )
+            manager.cancel()
+        future: Future[None] = self._executor.submit(
+            self._run_rebuild, root, manager, previous
+        )
+        with self._lock:
+            self._rebuild_jobs[root] = future
+            self._ready_roots.discard(root)
+        future.add_done_callback(
+            lambda done, root=root: self._forget_rebuild(root, done)
+        )
+        return {"accepted": True, "state": BUILDING_STATE}
+
+    def _cancel_rebuild(
+        self, workspace: str, registered: Sequence[str] | None
+    ) -> dict[str, bool]:
+        root, manager = self._manager_for(workspace, registered)
+        with self._lock:
+            job = self._rebuild_jobs.get(root)
+        cancelled = manager.cancel()
+        if not cancelled and job is not None:
+            cancelled = job.cancel()
+        return {"cancelled": cancelled}
+
+    def _impact(
+        self, workspace: str, path: str, registered: Sequence[str] | None
+    ) -> dict[str, Any]:
+        _, manager = self._manager_for(workspace, registered)
+        # 影响域查询是可选能力：管理器未提供时如实返回 501。
+        if not isinstance(manager, _ImpactProvider):
+            raise NotSupported(
+                {
+                    "code": "IMPACT_UNSUPPORTED",
+                    "message": "当前索引实现不支持影响域查询",
+                }
+            )
+        result = manager.impact(path)
+        return {
+            "path": result.changed,
+            "upstream": [asdict(item) for item in result.upstream],
+            "downstream": [asdict(item) for item in result.downstream],
+        }
+
+    # ------------------------------------------------------------------
+    # 管理器缓存与线程池
+    # ------------------------------------------------------------------
+    async def _run(self, call: Callable[[], T]) -> T:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, call)
+
+    def _resolve_root(self, workspace: str, registered: Sequence[str] | None) -> str:
+        try:
+            project_root = resolve_project_root(
+                workspace, registered_workspaces=registered
+            )
+        except ProjectRootError as exc:
+            raise _project_root_error(exc) from exc
+        return str(project_root.root)
+
+    def _manager_for(
+        self, workspace: str, registered: Sequence[str] | None
+    ) -> tuple[str, IndexManager]:
+        root = self._resolve_root(workspace, registered)
+        with self._lock:
+            manager = self._managers.get(root)
+            if manager is not None:
+                return root, manager
+            opening = self._opening.get(root)
+            if opening is None:
+                opening = Lock()
+                self._opening[root] = opening
+        try:
+            with opening:
+                with self._lock:
+                    manager = self._managers.get(root)
+                if manager is None:
+                    manager = self._open_manager(workspace, registered)
+                    with self._lock:
+                        self._managers[root] = manager
+        finally:
+            with self._lock:
+                if self._opening.get(root) is opening:
+                    del self._opening[root]
+        return root, manager
+
+    def _open_manager(
+        self, workspace: str, registered: Sequence[str] | None
+    ) -> IndexManager:
+        try:
+            return IndexManager.open(workspace, registered_workspaces=registered)
+        except ProjectRootError as exc:
+            raise _project_root_error(exc) from exc
+        except OSError as exc:
+            raise _io_error(exc) from exc
+
+    def _mark_ready(self, root: str, status: IndexStatus) -> None:
+        with self._lock:
+            if status.state in _NOT_READY_STATES:
+                self._ready_roots.discard(root)
+            else:
+                self._ready_roots.add(root)
+
+    def _run_rebuild(
+        self,
+        root: str,
+        manager: IndexManager,
+        previous: Future[None] | None,
+    ) -> None:
+        if previous is not None:
+            try:
+                previous.result()
+            except Exception as exc:  # noqa: BLE001 - 上一次的失败不影响本次
+                logger.warning("前一次索引重建失败：root=%s error=%s", root, exc)
+        try:
+            status = manager.rebuild()
+        except Exception:  # noqa: BLE001 - 后台任务不能把异常留给线程池
+            logger.exception("后台索引重建失败：root=%s", root)
+            return
+        self._mark_ready(root, status)
+
+    def _forget_rebuild(self, root: str, future: Future[None]) -> None:
+        with self._lock:
+            if self._rebuild_jobs.get(root) is future:
+                del self._rebuild_jobs[root]
+
+
+_service: IndexService | None = None
+_service_lock = Lock()
+
+
+def get_index_service() -> IndexService:
+    """进程级索引服务，首次请求时创建。"""
+    global _service
+    if _service is None:
+        with _service_lock:
+            if _service is None:
+                _service = IndexService()
+    return _service

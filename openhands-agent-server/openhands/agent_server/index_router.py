@@ -1,0 +1,297 @@
+"""检索索引的 REST 端点。
+
+六个 server 级端点挂在 ``/api/retrieval`` 下，另有一个会话级别的检索别名
+``/api/conversations/{conversation_id}/retrieval/search``：调用方不必先知道
+会话的工作目录，由服务端按会话解析。
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Annotated, Any, TypeVar, cast
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.dependencies import (
+    get_conversation_service,
+    get_workspaces_store,
+)
+from openhands.agent_server.index_service import (
+    IndexService,
+    SearchMode,
+    get_index_service,
+)
+from openhands.agent_server.persistence import FileWorkspacesStore, run_store
+from openhands.sdk.errors import Invalid, NotFound, OperationFailed
+from openhands.sdk.retrieval import IndexStatus, SearchResponse
+
+
+logger = logging.getLogger(__name__)
+
+F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
+
+_WORKSPACE_DESCRIPTION = "已登记的工作区 id，或一个存在的绝对目录路径"
+
+
+class SearchOptions(BaseModel):
+    """会话级别名与 server 级检索共享的检索参数。"""
+
+    query: str = Field(default="", max_length=4096, description="检索文本")
+    mode: SearchMode = Field(default="hybrid", description="检索通道")
+    top_k: int = Field(default=10, ge=1, le=50, description="返回条数上限")
+    expand: int = Field(default=0, ge=0, le=0, description="上下文扩展跳数")
+    path_filter: str | None = Field(default=None, description="相对路径子串过滤")
+
+
+class SearchRequest(SearchOptions):
+    workspace: str = Field(..., min_length=1, description=_WORKSPACE_DESCRIPTION)
+
+
+class EnsureRequest(BaseModel):
+    workspace: str = Field(..., min_length=1, description=_WORKSPACE_DESCRIPTION)
+    force: bool = Field(default=False, description="强制全量重建，忽略增量判定")
+
+
+class RebuildRequest(BaseModel):
+    workspace: str = Field(..., min_length=1, description=_WORKSPACE_DESCRIPTION)
+    cancel_if_running: bool = Field(
+        default=False, description="已有重建时先取消再重新开始"
+    )
+
+
+class WorkspaceRequest(BaseModel):
+    workspace: str = Field(..., min_length=1, description=_WORKSPACE_DESCRIPTION)
+
+
+class RebuildResponse(BaseModel):
+    accepted: bool
+    state: str
+
+
+class CancelResponse(BaseModel):
+    cancelled: bool
+
+
+class ImpactResponse(BaseModel):
+    path: str
+    upstream: list[dict[str, Any]] = Field(default_factory=list)
+    downstream: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _io_error_response(exc: OperationFailed) -> JSONResponse:
+    """``INDEX_IO_ERROR`` 的 500 响应。
+
+    服务端对 5xx 的 ``detail`` 默认脱敏，而这个 ``code`` 属于对外契约，
+    因此这里直接构造响应，而不是走统一的错误处理器。
+    """
+    detail: Mapping[str, object]
+    if isinstance(exc.detail, Mapping):
+        detail = exc.detail
+    else:
+        detail = {"code": "INDEX_IO_ERROR", "message": str(exc)}
+    return JSONResponse(status_code=500, content={"detail": dict(detail)})
+
+
+def _endpoint(name: str) -> Callable[[F], F]:
+    """记录 endpoint 与耗时，并把 ``INDEX_IO_ERROR`` 固定为契约化的 500。"""
+
+    def decorate(fn: F) -> F:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            started = time.perf_counter()
+            try:
+                return await fn(*args, **kwargs)
+            except OperationFailed as exc:
+                return _io_error_response(exc)
+            finally:
+                logger.info(
+                    "retrieval endpoint=%s took_ms=%d",
+                    name,
+                    int((time.perf_counter() - started) * 1000),
+                )
+
+        return cast(F, wrapper)
+
+    return decorate
+
+
+async def _resolve_workspace(
+    workspace: str, store: FileWorkspacesStore
+) -> tuple[str, list[str]]:
+    """返回 ``(工作区绝对路径, 已登记项目目录)``；未知标识一律 400。"""
+
+    def read() -> tuple[str, list[str]]:
+        persisted = store.load()
+        items = (
+            [*persisted.workspaces, *persisted.workspace_parents]
+            if persisted is not None
+            else []
+        )
+        registered = [item.path for item in items]
+        raw = workspace.strip()
+        for item in items:
+            if item.id == raw:
+                return item.path, registered
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute() or not candidate.is_dir():
+            raise Invalid(
+                {
+                    "code": "INVALID_WORKSPACE",
+                    "message": f"未知的 workspace 标识或路径：{workspace}",
+                }
+            )
+        return str(candidate.resolve()), registered
+
+    try:
+        return await run_store(read)
+    except OSError as exc:
+        raise OperationFailed(
+            {"code": "INDEX_IO_ERROR", "message": "无法读取工作区清单"}
+        ) from exc
+
+
+def _require_query(query: str) -> None:
+    if not query.strip():
+        raise Invalid({"code": "EMPTY_QUERY", "message": "query 不能为空"})
+
+
+async def _conversation_workspace(
+    conversation_id: UUID, service: ConversationService
+) -> str:
+    conversation = await service.get_conversation(conversation_id)
+    if conversation is None:
+        raise NotFound(f"Conversation not found: {conversation_id}")
+    working_dir = conversation.workspace.working_dir
+    if not working_dir:
+        raise NotFound(f"Conversation has no workspace: {conversation_id}")
+    return working_dir
+
+
+retrieval_router = APIRouter(prefix="/retrieval", tags=["Retrieval"])
+conversation_retrieval_router = APIRouter(tags=["Retrieval"])
+index_router = APIRouter()
+
+
+@retrieval_router.get("/index/status", response_model=IndexStatus)
+@_endpoint("index_status")
+async def index_status(
+    workspace: Annotated[str, Query(min_length=1, description=_WORKSPACE_DESCRIPTION)],
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> IndexStatus | JSONResponse:
+    """返回工作区索引的状态快照。"""
+    path, registered = await _resolve_workspace(workspace, store)
+    return await service.status(path, registered=registered)
+
+
+@retrieval_router.post("/index/ensure", response_model=IndexStatus)
+@_endpoint("index_ensure")
+async def index_ensure(
+    payload: EnsureRequest,
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> IndexStatus | JSONResponse:
+    """确保索引可用：必要时建立，``force`` 时全量重建。"""
+    path, registered = await _resolve_workspace(payload.workspace, store)
+    return await service.ensure(path, force=payload.force, registered=registered)
+
+
+@retrieval_router.post("/index/rebuild", response_model=RebuildResponse)
+@_endpoint("index_rebuild")
+async def index_rebuild(
+    payload: RebuildRequest,
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> RebuildResponse | JSONResponse:
+    """在后台开始一次全量重建；已有重建时默认返回 409。"""
+    path, registered = await _resolve_workspace(payload.workspace, store)
+    result = await service.rebuild(
+        path,
+        cancel_if_running=payload.cancel_if_running,
+        registered=registered,
+    )
+    return RebuildResponse(**result)
+
+
+@retrieval_router.post("/index/rebuild/cancel", response_model=CancelResponse)
+@_endpoint("index_rebuild_cancel")
+async def index_rebuild_cancel(
+    payload: WorkspaceRequest,
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> CancelResponse | JSONResponse:
+    """请求中止进行中的重建。"""
+    path, registered = await _resolve_workspace(payload.workspace, store)
+    result = await service.cancel_rebuild(path, registered=registered)
+    return CancelResponse(**result)
+
+
+@retrieval_router.post("/search", response_model=SearchResponse)
+@_endpoint("search")
+async def search(
+    payload: SearchRequest,
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> SearchResponse | JSONResponse:
+    """在工作区索引上做融合检索。"""
+    _require_query(payload.query)
+    path, registered = await _resolve_workspace(payload.workspace, store)
+    return await service.search(
+        path,
+        payload.query,
+        mode=payload.mode,
+        top_k=payload.top_k,
+        path_filter=payload.path_filter,
+        expand=payload.expand,
+        registered=registered,
+    )
+
+
+@retrieval_router.get("/graph/impact", response_model=ImpactResponse)
+@_endpoint("graph_impact")
+async def graph_impact(
+    workspace: Annotated[str, Query(min_length=1, description=_WORKSPACE_DESCRIPTION)],
+    path: Annotated[str, Query(min_length=1, description="变更文件的相对路径")],
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> ImpactResponse | JSONResponse:
+    """查询一个文件的上下游影响域；管理器未提供该能力时返回 501。"""
+    resolved, registered = await _resolve_workspace(workspace, store)
+    result = await service.impact(resolved, path, registered=registered)
+    return ImpactResponse(**result)
+
+
+@conversation_retrieval_router.post(
+    "/conversations/{conversation_id}/retrieval/search",
+    response_model=SearchResponse,
+)
+@_endpoint("conversation_search")
+async def conversation_search(
+    conversation_id: UUID,
+    payload: SearchOptions,
+    service: Annotated[IndexService, Depends(get_index_service)],
+    conversations: Annotated[ConversationService, Depends(get_conversation_service)],
+) -> SearchResponse | JSONResponse:
+    """用会话自己的工作目录做检索，调用方无需传 workspace。"""
+    _require_query(payload.query)
+    workspace = await _conversation_workspace(conversation_id, conversations)
+    return await service.search(
+        workspace,
+        payload.query,
+        mode=payload.mode,
+        top_k=payload.top_k,
+        path_filter=payload.path_filter,
+        expand=payload.expand,
+    )
+
+
+index_router.include_router(retrieval_router)
+index_router.include_router(conversation_retrieval_router)

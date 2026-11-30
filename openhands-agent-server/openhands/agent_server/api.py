@@ -64,6 +64,7 @@ from openhands.agent_server.experimental_features_router import (
 from openhands.agent_server.file_router import file_discovery_router, file_router
 from openhands.agent_server.git_router import git_router
 from openhands.agent_server.hooks_router import hooks_router
+from openhands.agent_server.index_router import index_router
 from openhands.agent_server.init_router import (
     InitService,
     init_router,
@@ -685,6 +686,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(profiles_router)
     api_router.include_router(agent_profiles_router)
     api_router.include_router(meta_profiles_router)
+    api_router.include_router(index_router)
     # /api/auth/* mints workspace cookies and requires the header to bootstrap,
     # so it lives under the header-only auth group.
     api_router.include_router(auth_router)
