@@ -64,6 +64,7 @@ from openhands.agent_server.experimental_features_router import (
 from openhands.agent_server.file_router import file_discovery_router, file_router
 from openhands.agent_server.git_router import git_router
 from openhands.agent_server.hooks_router import hooks_router
+from openhands.agent_server.index_router import index_router
 from openhands.agent_server.init_router import (
     InitService,
     init_router,
@@ -308,7 +309,9 @@ async def api_lifespan(api: FastAPI) -> AsyncIterator[None]:
         _ensure_server_tmux_tmpdir()
     )
     # Stale-session cleanup below queries tmux before any terminal exists.
-    locale_override = ensure_utf8_locale() if os.name == "posix" else None
+    locale_override: tuple[str, str | None] | None = (
+        ensure_utf8_locale() if os.name == "posix" else None
+    )
     secret_resolution: local_secret_resolution | None = None
     try:
         # Clean up stale tmux sessions from previous server runs
@@ -685,6 +688,7 @@ def _add_api_routes(app: FastAPI) -> None:
     api_router.include_router(profiles_router)
     api_router.include_router(agent_profiles_router)
     api_router.include_router(meta_profiles_router)
+    api_router.include_router(index_router)
     # /api/auth/* mints workspace cookies and requires the header to bootstrap,
     # so it lives under the header-only auth group.
     api_router.include_router(auth_router)
