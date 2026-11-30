@@ -1,5 +1,13 @@
-"""检索索引的公共入口：项目根解析、索引目录布局与清单。"""
+"""检索索引的公共入口：项目根解析、索引目录布局、清单与三路索引组件。"""
 
+from openhands.sdk.retrieval.chunking import (
+    DEFAULT_MAX_CHARS,
+    DEFAULT_OVERLAP_LINES,
+    DEFAULT_WINDOW_LINES,
+    Chunk,
+    chunk_file,
+    make_chunk_id,
+)
 from openhands.sdk.retrieval.file_enum import (
     DEFAULT_MAX_FILES,
     MAX_FILE_BYTES,
@@ -15,6 +23,14 @@ from openhands.sdk.retrieval.file_hash_index import (
     FileRecord,
     hash_file,
 )
+from openhands.sdk.retrieval.graph import (
+    DependencyGraph,
+    GraphEdge,
+    GraphNode,
+    ImpactItem,
+    ImpactResult,
+)
+from openhands.sdk.retrieval.lexical import LexicalHit, LexicalIndex
 from openhands.sdk.retrieval.manifest import (
     ALGO_VERSION,
     SCHEMA_VERSION,
@@ -35,33 +51,64 @@ from openhands.sdk.retrieval.paths import (
     ensure_index_dir,
     resolve_project_root,
 )
+from openhands.sdk.retrieval.vector import (
+    ChromaUnavailable,
+    ChromaVectorIndex,
+    Embedder,
+    InMemoryVectorIndex,
+    NullEmbedder,
+    VectorHit,
+    VectorIndex,
+    build_vector_index,
+)
 
 
 __all__ = [
     "ALGO_VERSION",
     "DB_FILENAME",
+    "DEFAULT_MAX_CHARS",
     "DEFAULT_MAX_FILES",
+    "DEFAULT_OVERLAP_LINES",
+    "DEFAULT_WINDOW_LINES",
     "MAX_FILE_BYTES",
     "SCHEMA_VERSION",
     "CandidateFile",
     "ChangeKind",
     "ChannelState",
     "ChannelStates",
+    "ChromaUnavailable",
+    "ChromaVectorIndex",
+    "Chunk",
+    "DependencyGraph",
+    "Embedder",
     "EnumerationResult",
     "FileChange",
     "FileHashIndex",
     "FileRecord",
+    "GraphEdge",
+    "GraphNode",
+    "ImpactItem",
+    "ImpactResult",
+    "InMemoryVectorIndex",
     "IndexManifest",
     "IndexPaths",
     "IndexStats",
+    "LexicalHit",
+    "LexicalIndex",
+    "NullEmbedder",
     "ProjectRoot",
     "ProjectRootError",
     "RebuildAction",
+    "VectorHit",
+    "VectorIndex",
+    "build_vector_index",
+    "chunk_file",
     "ensure_gitignored",
     "ensure_index_dir",
     "enumerate_files",
     "hash_file",
     "load_manifest",
+    "make_chunk_id",
     "needs_rebuild",
     "resolve_project_root",
     "write_manifest",
