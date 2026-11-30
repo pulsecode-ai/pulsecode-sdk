@@ -1,4 +1,4 @@
-"""检索索引的公共入口：项目根解析、索引目录布局、清单与三路索引组件。"""
+"""检索索引的公共入口：项目根解析、索引目录布局、清单、三路索引与融合编排。"""
 
 from openhands.sdk.retrieval.chunking import (
     DEFAULT_MAX_CHARS,
@@ -23,6 +23,13 @@ from openhands.sdk.retrieval.file_hash_index import (
     FileRecord,
     hash_file,
 )
+from openhands.sdk.retrieval.fusion import (
+    DEFAULT_RRF_K,
+    DEFAULT_WEIGHTS,
+    FusionHit,
+    merge_sources,
+    reciprocal_rank_fusion,
+)
 from openhands.sdk.retrieval.graph import (
     DependencyGraph,
     GraphEdge,
@@ -31,6 +38,14 @@ from openhands.sdk.retrieval.graph import (
     ImpactResult,
 )
 from openhands.sdk.retrieval.lexical import LexicalHit, LexicalIndex
+from openhands.sdk.retrieval.manager import (
+    IndexManager,
+    IndexState,
+    IndexStatus,
+    SearchHit,
+    SearchResponse,
+    UpdateResult,
+)
 from openhands.sdk.retrieval.manifest import (
     ALGO_VERSION,
     SCHEMA_VERSION,
@@ -52,10 +67,18 @@ from openhands.sdk.retrieval.paths import (
     resolve_project_root,
 )
 from openhands.sdk.retrieval.vector import (
+    DEFAULT_EMBED_BATCH,
+    DEFAULT_EMBED_RETRIES,
+    DEFAULT_EMBED_TIMEOUT,
+    DEFAULT_EMBEDDING_BASE_URL,
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
     ChromaUnavailable,
     ChromaVectorIndex,
     Embedder,
+    EmbeddingError,
     InMemoryVectorIndex,
+    LLMEmbedder,
     NullEmbedder,
     VectorHit,
     VectorIndex,
@@ -66,9 +89,17 @@ from openhands.sdk.retrieval.vector import (
 __all__ = [
     "ALGO_VERSION",
     "DB_FILENAME",
+    "DEFAULT_EMBEDDING_BASE_URL",
+    "DEFAULT_EMBEDDING_DIM",
+    "DEFAULT_EMBEDDING_MODEL",
+    "DEFAULT_EMBED_BATCH",
+    "DEFAULT_EMBED_RETRIES",
+    "DEFAULT_EMBED_TIMEOUT",
     "DEFAULT_MAX_CHARS",
     "DEFAULT_MAX_FILES",
     "DEFAULT_OVERLAP_LINES",
+    "DEFAULT_RRF_K",
+    "DEFAULT_WEIGHTS",
     "DEFAULT_WINDOW_LINES",
     "MAX_FILE_BYTES",
     "SCHEMA_VERSION",
@@ -81,24 +112,33 @@ __all__ = [
     "Chunk",
     "DependencyGraph",
     "Embedder",
+    "EmbeddingError",
     "EnumerationResult",
     "FileChange",
     "FileHashIndex",
     "FileRecord",
+    "FusionHit",
     "GraphEdge",
     "GraphNode",
     "ImpactItem",
     "ImpactResult",
     "InMemoryVectorIndex",
+    "IndexManager",
     "IndexManifest",
     "IndexPaths",
+    "IndexState",
     "IndexStats",
+    "IndexStatus",
+    "LLMEmbedder",
     "LexicalHit",
     "LexicalIndex",
     "NullEmbedder",
     "ProjectRoot",
     "ProjectRootError",
     "RebuildAction",
+    "SearchHit",
+    "SearchResponse",
+    "UpdateResult",
     "VectorHit",
     "VectorIndex",
     "build_vector_index",
@@ -109,7 +149,9 @@ __all__ = [
     "hash_file",
     "load_manifest",
     "make_chunk_id",
+    "merge_sources",
     "needs_rebuild",
+    "reciprocal_rank_fusion",
     "resolve_project_root",
     "write_manifest",
 ]
