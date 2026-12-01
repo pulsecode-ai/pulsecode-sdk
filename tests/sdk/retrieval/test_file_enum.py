@@ -6,6 +6,7 @@ from pathlib import Path
 from openhands.sdk.retrieval.file_enum import (
     MAX_FILE_BYTES,
     EnumerationResult,
+    classify_paths,
     enumerate_files,
 )
 from openhands.sdk.retrieval.paths import resolve_project_root
@@ -175,3 +176,19 @@ def test_truncation_and_determinism(tmp_path: Path) -> None:
     assert len(first.files) == 2
     assert [candidate.relpath for candidate in first.files] == ["a.txt", "b.txt"]
     assert first == second
+
+
+def test_classify_paths_only_touches_requested_files(tmp_path: Path) -> None:
+    """显式路径过滤不枚举目录，只返回给定且通过的候选。"""
+    project = tmp_path / "explicit"
+    project.mkdir()
+    (project / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (project / "b.py").write_text("x = 2\n", encoding="utf-8")
+    (project / "secret.pem").write_text("key\n", encoding="utf-8")
+
+    root = resolve_project_root(project, registered_workspaces=[project])
+    result = classify_paths(root, ["a.py", "secret.pem", "missing.py"])
+
+    assert [candidate.relpath for candidate in result.files] == ["a.py"]
+    assert result.skipped.get("sensitive") == 1
+    assert result.skipped.get("missing") == 1

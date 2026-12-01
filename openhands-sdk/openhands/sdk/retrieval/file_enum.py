@@ -14,7 +14,7 @@
 import logging
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -138,6 +138,50 @@ def enumerate_files(
     return EnumerationResult(
         files=collected, skipped=skipped, mode=mode, truncated=truncated
     )
+
+
+def classify_paths(
+    project_root: ProjectRoot, relpaths: Iterable[str]
+) -> EnumerationResult:
+    """只对显式给出的 ``relpath`` 应用候选过滤，不遍历目录。
+
+    定向增量更新时调用方已经知道哪些文件发生变化，因此这里不再枚举整个
+    工作区，只对给定路径做 stat 与二进制探测。未通过过滤的路径按原因计入
+    ``skipped``，调用方据此判断是否需要按删除处理。
+    """
+    workdir = project_root.workdir
+    if workdir is None:
+        workdir = project_root.root
+
+    mode: EnumerationMode = (
+        "git" if project_root.mode in ("git", "worktree") else "walk"
+    )
+    skipped: dict[str, int] = {}
+    collected: list[CandidateFile] = []
+    seen: set[str] = set()
+    for relpath in relpaths:
+        if relpath in seen:
+            continue
+        seen.add(relpath)
+        if _is_outside(relpath):
+            _bump(skipped, "outside_root")
+            continue
+        if _is_hard_excluded(relpath):
+            continue
+        candidate = _classify(_abs_in_workdir(workdir, relpath), relpath, skipped)
+        if candidate is not None:
+            collected.append(candidate)
+
+    collected.sort(key=lambda item: item.relpath)
+    logger.debug(
+        "显式路径过滤完成：root=%s mode=%s paths=%d files=%d skipped=%s",
+        project_root.root,
+        mode,
+        len(seen),
+        len(collected),
+        skipped,
+    )
+    return EnumerationResult(files=collected, skipped=skipped, mode=mode)
 
 
 def _iter_git_candidates(workdir: Path) -> Iterator[tuple[str, Path]]:

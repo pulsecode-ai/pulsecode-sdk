@@ -7,9 +7,9 @@
   否则指向文件节点）；
 - ``defines``：文件定义顶层函数/类。
 
-邻接表用 ``dict`` 维护并额外保留反向表，不使用第三方图库；序列化为
-``{"nodes", "edges", "reverse_adj"}`` 三段，``from_dict`` 仅依赖 ``nodes`` 与
-``edges`` 重建，因此往返等价。
+邻接表用 ``dict`` 维护并额外保留反向表，不使用第三方图库；序列化只落盘
+``{"nodes", "edges"}``，反向表由 ``edges`` 派生，``from_dict`` 用二者重建，
+因此往返等价且不重复存储反向邻接。
 """
 
 import ast
@@ -100,7 +100,16 @@ class DependencyGraph:
         self._edges: dict[tuple[str, str, str], GraphEdge] = {}
         self._forward: dict[str, dict[str, str]] = {}
         self._reverse: dict[str, dict[str, str]] = {}
-        self._unresolved: list[_PendingImport] = []
+        # relpath -> 该文件的文件节点与符号节点，使删除/覆盖只触碰自身节点。
+        self._nodes_by_relpath: dict[str, set[str]] = {}
+        self._files: set[str] = set()
+        # 模块名/路径后缀 -> 文件，替代每次解析导入时全量重建文件集。
+        self._module_files: dict[str, set[str]] = {}
+        self._absolute_index: dict[str, set[str]] = {}
+        # 未解析导入按"可能使它们可解析的模块键"索引，新增文件只触发相关项。
+        self._unresolved: set[_PendingImport] = set()
+        self._pending_by_key: dict[str, set[_PendingImport]] = {}
+        self._pending_by_source: dict[str, set[_PendingImport]] = {}
 
     # ------------------------------------------------------------------
     # 登记与删除
@@ -114,26 +123,28 @@ class DependencyGraph:
         """
         relpath = _normalize(relpath)
         self._remove_own(relpath)
-        self._unresolved = [p for p in self._unresolved if p.source != relpath]
-        self._nodes[relpath] = GraphNode(relpath, "file", relpath)
+        self._remove_pending_source(relpath)
+        self._register_node(GraphNode(relpath, "file", relpath))
 
         if relpath.endswith((".py", ".pyi")):
             self._add_python(relpath, text)
         else:
             self._add_other(relpath, text)
 
-        self._retry_unresolved()
+        self._retry_pending(_file_lookup_keys(relpath))
 
     def remove_file(self, relpath: str) -> None:
         """删除文件及其全部符号节点，以及任何以它们为端点的边。"""
         relpath = _normalize(relpath)
-        own = _ids_of(self._nodes, relpath)
-        for key, edge in list(self._edges.items()):
-            if edge.source in own or edge.target in own:
-                self._drop_edge(key)
-        for node_id in own:
-            self._nodes.pop(node_id, None)
-        self._unresolved = [p for p in self._unresolved if p.source != relpath]
+        own = self._nodes_by_relpath.get(relpath)
+        if own:
+            for node_id in list(own):
+                for target, edge_type in list(self._forward.get(node_id, {}).items()):
+                    self._drop_edge((node_id, target, edge_type))
+                for source, edge_type in list(self._reverse.get(node_id, {}).items()):
+                    self._drop_edge((source, node_id, edge_type))
+            self._unregister_nodes(set(own))
+        self._remove_pending_source(relpath)
 
     def has_file(self, relpath: str) -> bool:
         node = self._nodes.get(_normalize(relpath))
@@ -143,16 +154,14 @@ class DependencyGraph:
     # 查询
     # ------------------------------------------------------------------
     def files(self) -> list[str]:
-        return sorted(
-            node.node_id for node in self._nodes.values() if node.kind == "file"
-        )
+        return sorted(self._files)
 
     def symbols_of(self, relpath: str) -> list[str]:
         relpath = _normalize(relpath)
         return sorted(
-            node.node_id
-            for node in self._nodes.values()
-            if node.kind == "symbol" and node.relpath == relpath
+            node_id
+            for node_id in self._nodes_by_relpath.get(relpath, set())
+            if self._nodes[node_id].kind == "symbol"
         )
 
     def edge_count(self) -> int:
@@ -204,12 +213,7 @@ class DependencyGraph:
     # ------------------------------------------------------------------
     def to_dict(self) -> dict[str, object]:
         nodes = [
-            {
-                "node_id": node.node_id,
-                "kind": node.kind,
-                "relpath": node.relpath,
-                "line": node.line,
-            }
+            _node_payload(node)
             for node in sorted(self._nodes.values(), key=lambda n: n.node_id)
         ]
         edges = [
@@ -223,23 +227,21 @@ class DependencyGraph:
                 key=lambda e: (e.source, e.target, e.edge_type),
             )
         ]
-        reverse_adj = {
-            target: sorted(sources) for target, sources in sorted(self._reverse.items())
-        }
-        return {"nodes": nodes, "edges": edges, "reverse_adj": reverse_adj}
+        return {"nodes": nodes, "edges": edges}
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> "DependencyGraph":
         graph = cls()
         for raw in _as_list(payload.get("nodes")):
             item = cast(Mapping[str, object], raw)
+            node_id = cast(str, item["node_id"])
             node = GraphNode(
-                node_id=cast(str, item["node_id"]),
+                node_id=node_id,
                 kind=cast(Kind, item["kind"]),
-                relpath=cast(str, item["relpath"]),
+                relpath=cast(str, item.get("relpath")) or node_id.split("::", 1)[0],
                 line=cast(int | None, item.get("line")),
             )
-            graph._nodes[node.node_id] = node
+            graph._register_node(node)
         for raw in _as_list(payload.get("edges")):
             item = cast(Mapping[str, object], raw)
             graph._index_edge(
@@ -270,14 +272,98 @@ class DependencyGraph:
         _discard(self._reverse, edge.target, edge.source)
 
     def _remove_own(self, relpath: str) -> None:
-        own = _ids_of(self._nodes, relpath)
+        own = self._nodes_by_relpath.get(relpath)
         if not own:
             return
-        for key, edge in list(self._edges.items()):
-            if edge.source in own:
-                self._drop_edge(key)
-        for node_id in own:
-            self._nodes.pop(node_id, None)
+        for node_id in list(own):
+            for target, edge_type in list(self._forward.get(node_id, {}).items()):
+                self._drop_edge((node_id, target, edge_type))
+        self._unregister_nodes(set(own))
+
+    def _register_node(self, node: GraphNode) -> None:
+        if node.node_id in self._nodes:
+            self._unregister_nodes({node.node_id})
+        self._nodes[node.node_id] = node
+        self._nodes_by_relpath.setdefault(node.relpath, set()).add(node.node_id)
+        if node.kind != "file":
+            return
+        self._files.add(node.relpath)
+        module = _module_key(node.relpath)
+        if module is None:
+            return
+        self._module_files.setdefault(module, set()).add(node.relpath)
+        for key in _suffix_keys(module):
+            self._absolute_index.setdefault(key, set()).add(node.relpath)
+
+    def _unregister_nodes(self, node_ids: set[str]) -> None:
+        for node_id in node_ids:
+            node = self._nodes.pop(node_id, None)
+            if node is None:
+                continue
+            bucket = self._nodes_by_relpath.get(node.relpath)
+            if bucket is not None:
+                bucket.discard(node_id)
+                if not bucket:
+                    self._nodes_by_relpath.pop(node.relpath, None)
+            if node.kind != "file":
+                continue
+            self._files.discard(node.relpath)
+            module = _module_key(node.relpath)
+            if module is None:
+                continue
+            module_bucket = self._module_files.get(module)
+            if module_bucket is not None:
+                module_bucket.discard(node.relpath)
+                if not module_bucket:
+                    self._module_files.pop(module, None)
+            for key in _suffix_keys(module):
+                suffix_bucket = self._absolute_index.get(key)
+                if suffix_bucket is not None:
+                    suffix_bucket.discard(node.relpath)
+                    if not suffix_bucket:
+                        self._absolute_index.pop(key, None)
+
+    def _add_pending(self, ref: _PendingImport) -> None:
+        if ref in self._unresolved:
+            return
+        self._unresolved.add(ref)
+        self._pending_by_source.setdefault(ref.source, set()).add(ref)
+        for key in _pending_keys(ref):
+            self._pending_by_key.setdefault(key, set()).add(ref)
+
+    def _drop_pending(self, ref: _PendingImport) -> None:
+        if ref not in self._unresolved:
+            return
+        self._unresolved.discard(ref)
+        by_source = self._pending_by_source.get(ref.source)
+        if by_source is not None:
+            by_source.discard(ref)
+            if not by_source:
+                self._pending_by_source.pop(ref.source, None)
+        for key in _pending_keys(ref):
+            bucket = self._pending_by_key.get(key)
+            if bucket is not None:
+                bucket.discard(ref)
+                if not bucket:
+                    self._pending_by_key.pop(key, None)
+
+    def _remove_pending_source(self, source: str) -> None:
+        for ref in list(self._pending_by_source.get(source, set())):
+            self._drop_pending(ref)
+
+    def _retry_pending(self, keys: set[str]) -> None:
+        """只重试"新文件可能使其可解析"的悬空导入，避免每次登记全量重扫。"""
+        candidates: set[_PendingImport] = set()
+        for key in keys:
+            candidates.update(self._pending_by_key.get(key, set()))
+        for ref in candidates:
+            targets = self._resolve_ref(ref)
+            if not targets:
+                continue
+            self._drop_pending(ref)
+            for target in targets:
+                if target != ref.source:
+                    self._index_edge(GraphEdge(ref.source, target, "imports"))
 
     def _relpath_of(self, node_id: str) -> str | None:
         node = self._nodes.get(node_id)
@@ -355,9 +441,7 @@ class DependencyGraph:
         for stmt in tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 node_id = f"{relpath}::{stmt.name}"
-                self._nodes[node_id] = GraphNode(
-                    node_id, "symbol", relpath, stmt.lineno
-                )
+                self._register_node(GraphNode(node_id, "symbol", relpath, stmt.lineno))
                 self._index_edge(GraphEdge(relpath, node_id, "defines"))
 
         for stmt in ast.walk(tree):
@@ -394,7 +478,7 @@ class DependencyGraph:
             )
             candidates.append(dir_joined)
 
-        files = set(self.files())
+        files = self._files
         for candidate in candidates:
             for variant in _spec_variants(candidate):
                 if variant in files:
@@ -407,23 +491,11 @@ class DependencyGraph:
     def _apply_ref(self, ref: _PendingImport) -> None:
         targets = self._resolve_ref(ref)
         if not targets:
-            self._unresolved.append(ref)
+            self._add_pending(ref)
             return
         for target in targets:
             if target != ref.source:
                 self._index_edge(GraphEdge(ref.source, target, "imports"))
-
-    def _retry_unresolved(self) -> None:
-        kept: list[_PendingImport] = []
-        for ref in self._unresolved:
-            targets = self._resolve_ref(ref)
-            if targets:
-                for target in targets:
-                    if target != ref.source:
-                        self._index_edge(GraphEdge(ref.source, target, "imports"))
-            else:
-                kept.append(ref)
-        self._unresolved = kept
 
     def _resolve_ref(self, ref: _PendingImport) -> set[str]:
         targets: set[str] = set()
@@ -466,34 +538,71 @@ class DependencyGraph:
         return targets
 
     def _match_module_file(self, path: str) -> str | None:
-        files = set(self.files())
+        bucket = self._module_files.get(path)
+        if not bucket:
+            return None
         for candidate in (f"{path}.py", f"{path}/__init__.py"):
-            if candidate in files:
+            if candidate in bucket:
                 return candidate
         return None
 
     def _match_absolute(self, module: str) -> str | None:
-        suffix = module.replace(".", "/")
-        files = self.files()
-        matches = {
-            relpath
-            for relpath in files
-            if relpath == f"{suffix}.py"
-            or relpath.endswith(f"/{suffix}.py")
-            or relpath == f"{suffix}/__init__.py"
-            or relpath.endswith(f"/{suffix}/__init__.py")
-        }
-        if len(matches) == 1:
-            return next(iter(matches))
+        bucket = self._absolute_index.get(module.replace(".", "/"))
+        if bucket is not None and len(bucket) == 1:
+            return next(iter(bucket))
         return None
+
+
+def _node_payload(node: GraphNode) -> dict[str, object]:
+    """节点序列化：``relpath`` 可由 ``node_id`` 派生，``line`` 为空时省略。"""
+    payload: dict[str, object] = {"node_id": node.node_id, "kind": node.kind}
+    if node.line is not None:
+        payload["line"] = node.line
+    return payload
 
 
 def _normalize(relpath: str) -> str:
     return relpath.replace("\\", "/").strip("/")
 
 
-def _ids_of(nodes: Mapping[str, GraphNode], relpath: str) -> set[str]:
-    return {node_id for node_id, node in nodes.items() if node.relpath == relpath}
+def _module_key(relpath: str) -> str | None:
+    """把 ``.py`` 文件映射为可被 ``_match_module_file`` 命中的模块路径。"""
+    if not relpath.endswith(".py"):
+        return None
+    module = relpath[: -len(".py")]
+    if module.endswith("/__init__"):
+        module = module[: -len("/__init__")]
+    return module
+
+
+def _suffix_keys(module: str) -> list[str]:
+    """模块路径及其全部路径后缀，对应 ``_match_absolute`` 的后缀匹配。"""
+    parts = module.split("/")
+    return ["/".join(parts[index:]) for index in range(len(parts))]
+
+
+def _file_lookup_keys(relpath: str) -> set[str]:
+    """新增文件能触发哪些悬空导入重试。"""
+    module = _module_key(relpath)
+    return set() if module is None else set(_suffix_keys(module))
+
+
+def _pending_keys(ref: _PendingImport) -> set[str]:
+    """一个悬空导入可能被哪些新增模块路径解析。"""
+    keys: set[str] = set()
+    if ref.level > 0:
+        base = posixpath.dirname(ref.source)
+        for _ in range(ref.level - 1):
+            base = posixpath.dirname(base)
+        if ref.module:
+            keys.add(posixpath.join(base, ref.module.replace(".", "/")))
+        elif ref.names:
+            keys.update(posixpath.join(base, name) for name in ref.names)
+        else:
+            keys.add(base)
+    elif ref.module:
+        keys.add(ref.module.replace(".", "/"))
+    return keys
 
 
 def _discard(adjacency: dict[str, dict[str, str]], outer: str, inner: str) -> None:

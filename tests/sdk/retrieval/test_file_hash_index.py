@@ -166,6 +166,44 @@ def test_missing_candidate_is_delete(tmp_path: Path) -> None:
     assert remaining_count == 1
 
 
+def test_diff_paths_only_reports_requested_paths(tmp_path: Path) -> None:
+    """显式路径比对不会把未请求的既有记录误判为 DELETE。"""
+    relpaths = ["a.py", "b.py"]
+    for relpath in relpaths:
+        _write(tmp_path, relpath, "x\n")
+
+    with _index(tmp_path) as index:
+        _seed(index, tmp_path, relpaths)
+        (tmp_path / "b.py").unlink()
+
+        changes = index.diff_paths({}, ["b.py"], root=tmp_path)
+
+    assert [(change.kind, change.relpath) for change in changes] == [
+        (ChangeKind.DELETE, "b.py")
+    ]
+
+
+def test_diff_paths_marks_modify_and_add(tmp_path: Path) -> None:
+    """显式路径同时覆盖新增与修改，缺记录的候选判 ADD。"""
+    _write(tmp_path, "a.py", "print(1)\n")
+    _write(tmp_path, "new.py", "print(3)\n")
+
+    with _index(tmp_path) as index:
+        _seed(index, tmp_path, ["a.py"])
+        (tmp_path / "a.py").write_text("print(2)\nprint(3)\n", encoding="utf-8")
+        candidates = {
+            "a.py": _candidate(tmp_path, "a.py"),
+            "new.py": _candidate(tmp_path, "new.py"),
+        }
+
+        changes = index.diff_paths(candidates, ["a.py", "new.py"], root=tmp_path)
+
+    assert [(change.kind, change.relpath) for change in changes] == [
+        (ChangeKind.MODIFY, "a.py"),
+        (ChangeKind.ADD, "new.py"),
+    ]
+
+
 def test_candidate_deleted_before_hash_becomes_delete(tmp_path: Path) -> None:
     """元数据变化但文件已消失（hasher 抛 OSError）→ DELETE。"""
     relpath = "a.py"

@@ -169,11 +169,6 @@ def test_truncated_fts_db_fails_loudly_instead_of_serving_stale(
         IndexManager.open(repo, vector_backend="memory")
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="已知缺口 T27-3：删除 lexical.sqlite 后仅重建空表，ensure 未触发重索引，"
-    "status=ready 但检索为空；已上报 leader，待核心修复",
-)
 def test_deleted_fts_db_should_rebuild_or_error(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo", {"alpha.py": ALPHA})
     with IndexManager.open(repo, vector_backend="memory") as manager:
@@ -188,6 +183,29 @@ def test_deleted_fts_db_should_rebuild_or_error(tmp_path: Path) -> None:
             f"删除 FTS db 后仍应自愈或明确报错，而不是静默丢数据："
             f"state={status.state} files_indexed={status.files_indexed}"
         )
+        assert [hit.path for hit in hits] == ["alpha.py"]
+
+
+def test_partial_fts_data_loss_triggers_full_rebuild(tmp_path: Path) -> None:
+    """词法库仍在但部分行缺失时，依据 manifest 记录的块数触发全量重建。"""
+    repo = _init_repo(tmp_path / "repo", {"alpha.py": ALPHA, "beta.py": BETA})
+    with IndexManager.open(repo, vector_backend="memory") as manager:
+        manager.ensure()
+        assert manager.search("alphaneedle").results
+
+    conn = sqlite3.connect(str(_paths(repo) / "lexical.sqlite"))
+    try:
+        with conn:
+            conn.execute("DELETE FROM chunks WHERE relpath = ?", ("alpha.py",))
+    finally:
+        conn.close()
+
+    with IndexManager.open(repo, vector_backend="memory") as manager:
+        status = manager.ensure()
+        assert status.state == "ready"
+        assert [hit.path for hit in manager.search("alphaneedle").results] == [
+            "alpha.py"
+        ]
 
 
 # ----------------------------------------------------------------------

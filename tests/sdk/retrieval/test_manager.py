@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import openhands.sdk.retrieval.manager as manager_module
 from openhands.sdk.retrieval.manager import IndexManager
 
 
@@ -119,6 +120,42 @@ def test_update_deleted_file_stops_matching(manager: IndexManager, repo: Path) -
 
     assert result.deleted == 1
     assert response.results == []
+
+
+def test_explicit_update_does_not_enumerate_workspace(
+    manager: IndexManager, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """显式 changed_paths 增量更新不依赖全量枚举，只处理给定路径。"""
+    manager.ensure()
+    (repo / "alpha.py").write_text(
+        '"""Alpha module."""\n\n\ndef alpha_function() -> str:\n'
+        '    return "alphaneedle changed"\n',
+        encoding="utf-8",
+    )
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("显式增量不应调用全量 enumerate_files")
+
+    monkeypatch.setattr(manager_module, "enumerate_files", _fail)
+
+    result = manager.update(changed_paths=["alpha.py"])
+
+    assert result.modified == 1
+
+
+def test_explicit_update_deleted_path_keeps_other_files(
+    manager: IndexManager, repo: Path
+) -> None:
+    """显式传入删除路径时只删该文件，不把其它清单记录误判为删除。"""
+    manager.ensure()
+    (repo / "beta.py").unlink()
+
+    result = manager.update(changed_paths=["beta.py"])
+
+    assert result.deleted == 1
+    assert [hit.path for hit in manager.search("alphaneedle").results] == ["alpha.py"]
+    assert manager.search("betaneedle").results == []
+    assert manager.status().files_indexed == 2
 
 
 def test_search_returns_lexical_hit(manager: IndexManager) -> None:
