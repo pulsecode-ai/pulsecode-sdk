@@ -26,6 +26,7 @@
 | 2026-12-01 | T27 一致性/降级/自愈 | `feature/t26-27-baseline-consistency` | 新增 `tests/sdk/retrieval/test_consistency_recovery.py`：删除源文件、`git checkout` 回滚、manifest 删除/截断重建、FTS db 截断报错、FTS db 删除的 xfail 缺口、chromadb 缺失降级、plain 未登记拒绝/已登记可用 | `pytest tests/sdk/retrieval/ -q` **76 passed, 1 xfailed**；`ruff check` 全过；五类场景四类自愈/明确降级通过，FTS db 删除为已知缺口（xfail strict=False） | 缺陷 D4：删除 `lexical.sqlite` 后 ensure 不重索引，status=ready 但 search 静默为空；仅登记未修核心 |
 | 2026-12-01 | T09 检索触发矩阵 | `feature/t09-trigger-matrix` | 新增检索触发矩阵接线：SessionStart 300ms 快速扫、超时转后台不阻塞；文件写类工具事件收集改动路径定向 `update(changed_paths)`；terminal 2s 去抖合并快扫；命中 stale 只读 mtime 校验后走后台去抖刷新（不写 search 热路径）。附带修复 `file_hash_index`/`lexical` SQLite 连接跨线程（`check_same_thread=False`，由 manager 锁串行化）；新增 14 个触发测试（8 retrieval + 6 wiring），测试 helper 改名 `_WiringFileAction` 规避 `Action` 全局按类名注册的同名冲突 | `pytest tests/sdk/retrieval/` **78 passed**；ruff format/check 全过；conversation 全量为「8 个基线既有失败 + 1 flaky（单跑 5 次全过）」，已用失败节点对比基线确认非本次回归 | 关联门禁 G5；后台线程触发依赖 SQLite 跨线程修复，否则真实运行全废 |
 | 2026-12-01 | T24 TS 检索客户端 | `feature/t24-retrieval-client` | `clients/typescript` 新增 `RetrievalClient`（status/ensure/rebuild/cancel/search/impact/searchInConversation）并在 `clients.ts`/`index.ts` 导出；对接 `/api/retrieval/*`（`search`=POST、`impact`=GET `/graph/impact`）与会话别名；7 个端点登记 `endpoint-audit` client-ahead | 该包 `npm run build` ✅、新测试 **10/10**、新增代码 lint 0 error；`check:public-type-budget` 通过（0 any / 103 unknown） | 整包 lint 3 error + 1 测试超时为基线既有（`git stash -u` 对照确认）；类型手写，待 pinned OpenAPI 升级后回退生成类型 |
+| 2026-12-01 | T26/T27 缺陷修复 D1–D4 | `feature/fix-retrieval-defects` | graph 索引化（relpath→节点、模块名 dict、未解析导入按模块 key 增量重试，消除 O(N²) 与全量 `files()` 排序）；`update(changed_paths)` 走 `classify_paths`+`diff_paths` 定向处理、不再全量枚举，全量快扫语义不变，并改批量词法事务；graph.json 紧凑序列化 + 去可派生 `reverse_adj` + 省略派生 `relpath`/空 `line`；manifest 记 `lexical_chunks`、重开发现后端行数不一致即 FULL 重建自愈；移除未使用的 `files_sha` 索引 | 5000 文件复测（reps=3，为满足时限）：首次建索引 **242 s**（基线 436.6 s，−44%）；增量 P50/P95 **379/416 ms ≤ 500 ms 达标**；检索 P95 **153.54 ms ≤ 2 s 达标**；体积比 **3.46×**（基线 4.74×，graph.json 2000 文件 1.89 MB→0.91 MB，−52%；**仍未达 2.5×**）；`pytest tests/sdk/retrieval/` **97 passed, 0 xfailed** | D1/D2/D4 达标；D3 主因（graph.json）已消除，残差为词法 FTS 固有成本，未改 lexical 契约，留作 residual（见下） |
 ## T26 实测对照
 
 **测试条件**：合成 5002 个 `.py` 文件仓（`src/pkg/mod0000.py`…，前 1200 个模块构成 import 依赖链），固定 24 条查询 × 10 次重复，`hybrid` 融合 `top_k=10`。原生基准为 `os.walk` 枚举后逐文件子串扫描（等价无 `rg` 时 grep 的 Python 回退），不建索引。
@@ -60,6 +61,19 @@
 - **D2**：`update(changed_paths=[1 文件])` 仍先全量 `enumerate_files` 并读全部文件探测，增量耗时≈全量枚举（≈2982 ms），单文件处理本身 <10 ms。
 - **D3**：索引体积超标，`graph.json` 以 `indent=2` 打印 nodes+edges+reverse_adj 为主因。
 - **D4**：删除 `lexical.sqlite` 后重开会重建空表，manifest 仍有效、`_probe_changes` 无变化 → `ensure()` 不重建，`status=ready` 但 `search` 为空（静默丢数据）；已用 `xfail(strict=False)` 固化，待核心修复。
+
+### D1–D4 修复结果（`feature/fix-retrieval-defects`，已合入 develop）
+
+| 缺陷 | 修复方式 | 复测结果 |
+|---|---|---|
+| D1 图 O(N²) | 维护 relpath→节点、模块名 dict 索引；未解析导入按模块 key 增量重试；删除仅触碰自身节点与出/入边 | 首次建索引 436.6 s→242 s（−44%）；2000 文件 103 s→73.7 s |
+| D2 增量全量枚举 | 显式 `changed_paths` 走 `classify_paths` + `diff_paths`，只处理显式路径；全量快扫路径语义不变；批量词法事务 | 增量 P50/P95 2982/3552 ms → **379/416 ms**（≤500 达标） |
+| D3 索引体积 | graph.json 紧凑序列化 + 去 `reverse_adj` + 省略派生 `relpath`/空 `line`；移除死 `files_sha` 索引 | 4.74×→**3.46×**；graph.json 1.89 MB→0.91 MB（−52%）；**未达 2.5×** |
+| D4 删 FTS 库丢数据 | manifest 记 `lexical_chunks`；重开时后端行数与清单不一致即触发 FULL 重建自愈；移除测试 xfail | 删 `lexical.sqlite` 后 `ensure()` 自愈重建；该用例由 xfailed→pass（全量 **0 xfailed**） |
+
+> **D3 residual（如实登记）**：graph.json 主因已消除（−52%），但索引体积比 3.46× 仍高于 2.5×。残差来源为词法 FTS5 固有成本——单块 `body` 全文（约等于源码 1×）+ 倒排索引（约 0.5–1×）合计约 2×。在不改 `LexicalIndex.search` 返回 body 的公开契约、不引入 contentless 文件格式的前提下无法进一步压缩；若须达 2.5× 需另立项评估 lexical 内部存储改造（如 contentless + 回表取 body）。本轮按 leader 边界不做该大改。
+>
+> 5000 文件复测使用 `--reps 3`（默认 12）：原生全盘 grep 5000 文件约 4–6 s/次，24 查询×12 次预计 >15 min，故降笔数以满足时限；`reps` 仅影响检索分位数的样本量，不改变建索引/增量/体积指标。
 
 ## T27 五类场景验收
 
