@@ -82,7 +82,9 @@ class LexicalIndex:
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         instance = cls(db_path)
-        connection = sqlite3.connect(str(db_path))
+        # 索引维护可在后台触发线程执行（见 IndexManager 的去抖刷新），
+        # 跨线程访问由调用方 IndexManager._guard() 的 RLock 串行化。
+        connection = sqlite3.connect(str(db_path), check_same_thread=False)
         connection.execute(_CREATE_TABLE_SQL)
         connection.commit()
         instance._conn = connection

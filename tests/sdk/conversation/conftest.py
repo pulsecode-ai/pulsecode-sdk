@@ -2,6 +2,18 @@
 
 from unittest.mock import Mock
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _disable_retrieval_triggers(monkeypatch):
+    """会话测试默认关闭真实索引触发，避免在临时目录建索引。
+
+    触发矩阵本身由 ``tests/sdk/retrieval/test_retrieval_triggers.py`` 与
+    ``test_retrieval_triggers_wiring.py`` 用注入的假管理器覆盖。
+    """
+    monkeypatch.setenv("PULSECODE_RETRIEVAL_TRIGGERS", "0")
+
 
 def create_mock_http_client(conversation_id: str | None = None):
     """Create a comprehensive mock HTTP client for RemoteConversation.

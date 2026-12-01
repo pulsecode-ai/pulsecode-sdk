@@ -118,6 +118,7 @@ from openhands.sdk.plugin import (
     load_available_plugins,
 )
 from openhands.sdk.plugin.strict_fetch import expand_plugin_source
+from openhands.sdk.retrieval.manager import RetrievalTriggerController
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
@@ -153,6 +154,11 @@ from openhands.sdk.workspace import LocalWorkspace
 
 
 logger = get_logger(__name__)
+
+# file_editor 命令中会写入文件的子集；``view`` 只读不触发索引更新。
+_FILE_WRITE_COMMANDS: Final[frozenset[str]] = frozenset(
+    {"create", "str_replace", "insert", "undo_edit"}
+)
 
 ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
@@ -275,6 +281,7 @@ class LocalConversation(BaseConversation):
     _resolved_plugins: list[ResolvedPluginSource] | None
     _plugins_loaded: bool
     _pending_hook_config: HookConfig | None  # Hook config to combine with plugin hooks
+    _retrieval_triggers: RetrievalTriggerController
     _mcp_tool_provider: MCPToolProvider
     _mcp_startup_budget: float | None
     _late_mcp_lock: threading.Lock
@@ -483,6 +490,7 @@ class LocalConversation(BaseConversation):
         ws_path = Path(self.workspace.working_dir)
         if not ws_path.exists():
             ws_path.mkdir(parents=True, exist_ok=True)
+        self._retrieval_triggers = RetrievalTriggerController(ws_path)
         self._state = ConversationState.create(
             id=desired_id,
             agent=agent,
@@ -605,7 +613,9 @@ class LocalConversation(BaseConversation):
         # This runs on first run()/send_message() call and handles both
         # explicit hooks and plugin hooks in one place
         self._hook_processor = None
-        self._on_event = self._tree_stamping(self._rules_injecting(base_callback))
+        self._on_event = self._tree_stamping(
+            self._rules_injecting(self._retrieval_triggering(base_callback))
+        )
         self._on_token = (
             BaseConversation.compose_callbacks(token_callbacks)
             if token_callbacks
@@ -712,6 +722,63 @@ class LocalConversation(BaseConversation):
 
         return cast(ConversationCallbackType, wrapped)
 
+    def _retrieval_triggering(
+        self, inner: ConversationCallbackType
+    ) -> ConversationCallbackType:
+        """Wrap a callback so tool events also drive index maintenance.
+
+        The trigger runs before ``inner`` and never raises: index freshness is
+        best-effort and must not affect event persistence or caller callbacks.
+        """
+
+        def wrapped(event: Event) -> None:
+            try:
+                self._maybe_trigger_retrieval(event)
+            except Exception:
+                logger.exception("检索触发失败（已忽略）")
+            inner(event)
+
+        return cast(ConversationCallbackType, wrapped)
+
+    def _start_retrieval_triggers(self) -> None:
+        """SessionStart 快扫：最多阻塞 300ms，剩余工作转后台线程。"""
+        try:
+            self._retrieval_triggers.start()
+        except Exception:
+            logger.exception("启动检索触发失败（已忽略）")
+
+    def _maybe_trigger_retrieval(self, event: Event) -> None:
+        """Map file-writing and terminal observations to index triggers."""
+        if not isinstance(event, ObservationEvent):
+            return
+
+        if event.tool_name == "terminal":
+            self._retrieval_triggers.on_terminal()
+            return
+        if event.tool_name != "file_editor":
+            return
+        if not self._is_file_write_observation(event):
+            return
+        relpath = self._touched_rule_path(event)
+        if relpath is not None:
+            self._retrieval_triggers.on_file_write(relpath)
+
+    def _is_file_write_observation(self, event: ObservationEvent) -> bool:
+        command: object = getattr(event.observation, "command", None)
+        action_event = self._action_event_for(event.action_id)
+        if action_event is not None and action_event.action is not None:
+            command = getattr(action_event.action, "command", command)
+        return isinstance(command, str) and command in _FILE_WRITE_COMMANDS
+
+    def _action_event_for(self, action_id: EventID) -> ActionEvent | None:
+        """Return the ``ActionEvent`` an observation correlates to, if any."""
+        with contextlib.suppress(KeyError):
+            idx = self._state.events.get_index(action_id)
+            action_event = self._state.events[idx]
+            if isinstance(action_event, ActionEvent):
+                return action_event
+        return None
+
     def _maybe_inject_path_rules(self, event: Event) -> Event:
         """Return ``event`` with matching path-rule content, or unchanged.
 
@@ -749,11 +816,8 @@ class LocalConversation(BaseConversation):
         None when the action has no file ``path`` or the path is outside the
         workspace.
         """
-        action_event: Event | None = None
-        with contextlib.suppress(KeyError):
-            idx = self._state.events.get_index(event.action_id)
-            action_event = self._state.events[idx]
-        if not isinstance(action_event, ActionEvent) or action_event.action is None:
+        action_event = self._action_event_for(event.action_id)
+        if action_event is None or action_event.action is None:
             return None
         # Read the field directly rather than model_dump(): avoids copying large
         # edit payloads (file_text/old_str/new_str) just to read the path.
@@ -1561,9 +1625,13 @@ class LocalConversation(BaseConversation):
                 visualizer=self._visualizer,
                 conversation_stats=self._state.stats,
             )
-            self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
+            self._on_event = self._tree_stamping(
+                self._rules_injecting(self._retrieval_triggering(raw_on_event))
+            )
             self._hook_processor.set_conversation_state(self._state)
             self._hook_processor.run_session_start()
+
+        self._start_retrieval_triggers()
 
         self._plugins_loaded = True
 
@@ -1655,7 +1723,9 @@ class LocalConversation(BaseConversation):
             visualizer=self._visualizer,
             conversation_stats=self._state.stats,
         )
-        self._on_event = self._tree_stamping(self._rules_injecting(raw_on_event))
+        self._on_event = self._tree_stamping(
+            self._rules_injecting(self._retrieval_triggering(raw_on_event))
+        )
         self._hook_processor.set_conversation_state(self._state)
         self._hook_processor.run_session_start()
 
@@ -3623,6 +3693,10 @@ class LocalConversation(BaseConversation):
             hook_processor = self._hook_processor
             if hook_processor is not None:
                 hook_processor.run_session_end()
+            try:
+                self._retrieval_triggers.close()
+            except Exception as e:
+                logger.warning(f"Error closing retrieval triggers: {e}")
             try:
                 self._end_observability_span()
             except AttributeError:
