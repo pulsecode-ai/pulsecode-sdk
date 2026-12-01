@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 _CREATE_TABLE_SQL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
-    "relpath, "
+    "relpath UNINDEXED, "
     "symbol, "
     "body, "
     "content='', "
@@ -39,10 +39,12 @@ _CREATE_TABLE_SQL = (
 )
 
 # 行区间与 ext_id 元数据。chunk_id 即本表 rowid，与 FTS5 的 rowid 一一对应。
+# ext_id 存 sha1 原始 20 字节（BLOB），读取时再还原成 hex str 作为融合 key；
+# 相比 40 字符 TEXT 显著压缩了行数据体积，且无需 ext_id 索引。
 _CREATE_META_SQL = """
 CREATE TABLE IF NOT EXISTS chunk_meta (
   chunk_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-  ext_id     TEXT,
+  ext_id     BLOB,
   relpath    TEXT,
   start_line INTEGER,
   end_line   INTEGER,
@@ -50,9 +52,9 @@ CREATE TABLE IF NOT EXISTS chunk_meta (
 )
 """
 
+# 仅 relpath 需要索引（按文件删除高频）；ext_id 的查找改为低频全表扫描。
 _CREATE_META_INDEXES_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_chunk_meta_relpath ON chunk_meta(relpath)",
-    "CREATE INDEX IF NOT EXISTS idx_chunk_meta_ext_id ON chunk_meta(ext_id)",
 )
 
 _INSERT_META_SQL = (
@@ -177,7 +179,11 @@ class LexicalIndex:
             return self._delete_relpath_rows(conn, relpath)
 
     def delete_chunks(self, chunk_ids: Iterable[str]) -> int:
-        """按 ``chunk_id``（``ext_id``）批量删除，返回删除的行数。"""
+        """按 ``chunk_id``（``ext_id``）批量删除，返回删除的行数。
+
+        ``ext_id`` 不建索引，因此这里是低频的全表扫描路径；正确性由 ext_id
+        的 BLOB 精确匹配保证。
+        """
         ids = list(dict.fromkeys(chunk_ids))
         if not ids:
             return 0
@@ -185,12 +191,13 @@ class LexicalIndex:
         removed = 0
         with conn:
             for batch in _batched(ids, _DELETE_BATCH_SIZE):
-                placeholders = ",".join("?" for _ in batch)
+                blobs = [_ext_id_to_blob(ext_id) for ext_id in batch]
+                placeholders = ",".join("?" for _ in blobs)
                 rows = conn.execute(
                     "SELECT chunk_id FROM chunk_meta WHERE ext_id IN ("
                     + placeholders
                     + ")",
-                    batch,
+                    blobs,
                 ).fetchall()
                 rowids = [int(row[0]) for row in rows]
                 if not rowids:
@@ -221,7 +228,7 @@ class LexicalIndex:
         rows = conn.execute(_SELECT_SEARCH_SQL, (match_expression, limit)).fetchall()
         return [
             LexicalHit(
-                chunk_id=str(row[1]) if row[1] is not None else str(row[0]),
+                chunk_id=_blob_to_ext_id(row[1]) if row[1] is not None else str(row[0]),
                 relpath=str(row[2]),
                 start_line=int(row[3]),
                 end_line=int(row[4]),
@@ -246,7 +253,7 @@ class LexicalIndex:
         cursor = conn.execute(
             _INSERT_META_SQL,
             (
-                chunk.chunk_id,
+                _ext_id_to_blob(chunk.chunk_id),
                 relpath,
                 chunk.start_line,
                 chunk.end_line,
@@ -274,6 +281,21 @@ class LexicalIndex:
             _delete_rowids(conn, rowids)
         conn.execute("DELETE FROM chunk_meta WHERE relpath = ?", (relpath,))
         return len(rowids)
+
+
+def _ext_id_to_blob(ext_id: str) -> bytes:
+    """把 sha1 hex 字符串还原为 20 字节原始值（块标识恒为 hex）。"""
+    try:
+        return bytes.fromhex(ext_id)
+    except ValueError as exc:
+        raise ValueError(f"非法 ext_id（应为 sha1 hex）：{ext_id!r}") from exc
+
+
+def _blob_to_ext_id(value: object) -> str:
+    """把 ``chunk_meta.ext_id`` 的 BLOB 还原成 hex str 融合 key。"""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    return str(value)
 
 
 def _delete_rowids(conn: sqlite3.Connection, rowids: Sequence[int]) -> None:

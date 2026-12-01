@@ -151,7 +151,11 @@ def test_chunk_meta_rowid_aligns_with_fts_rowid(tmp_path: Path) -> None:
         meta = dict(conn.execute("SELECT chunk_id, ext_id FROM chunk_meta"))
         fts_rowids = {int(row[0]) for row in conn.execute("SELECT rowid FROM chunks")}
         assert set(meta) == fts_rowids
-        assert {meta[rowid] for rowid in fts_rowids} == {
+        # ext_id 以 20 字节 sha1 原值存 BLOB，读取时再还原为 hex str。
+        assert all(
+            isinstance(blob, bytes) and len(blob) == 20 for blob in meta.values()
+        )
+        assert {bytes(blob).hex() for blob in meta.values()} == {
             first.chunk_id,
             second.chunk_id,
         }
