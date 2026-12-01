@@ -22,3 +22,66 @@
 | 2026-11-30 | P5-B code_search 工具 | `feature/p5-tool` | 新增 `openhands-tools/.../code_search/{__init__,definition,impl}.py`（search/status/rebuild、`create(conv_state)`、manager 延迟构造与缓存、渲染 `path:start-end` + score + sources）；`preset/planning.py` 加入 code_search | `pytest tests/tools/code_search/` **7 passed**；ruff、pre-commit 全过 | 参数字典含 top_k 1..50 校验；无 workspace 返回错误文本不抛 |
 | 2026-11-30 | P6-A 检索 REST | `feature/p5-api` | 新增 `index_router.py`（6 server 级 + 1 会话级别名）+ `index_service.py`（workspace id 优先/路径回退、ThreadPoolExecutor 隔离阻塞、manager 按 root 缓存）；`api.py` 仅追加 include_router；错误码 INVALID_WORKSPACE/EMPTY_QUERY/NEEDS_PROJECT_DIR/INDEX_NOT_READY/REBUILD_IN_PROGRESS/INDEX_IO_ERROR | `pytest tests/agent_server/test_index_router.py` **7 passed**；ruff、pre-commit（含 pyright）全过 | 修复 api.py 在 Windows 下 pyright 平台收窄误报（locale_override 显式标注，不改变行为） |
 | 2026-11-30 | T18b Chroma 实测门禁 | 仓库外独立环境 `D:\Desktop\develop\.venv` | 安装 chromadb 并实测：①Python 3.13.5 下 onnxruntime 1.32.0 wheel 可用 ②protobuf 7.36.2 与 OTLP-grpc / kubernetes / tokenizers 均可导入 ③环境体积 301MB、安装约 6.5 分钟；`PersistentClient` 1024 维 upsert 20 条 → query top3 → delete → count 18，耗时 1.22s | 结论：三项门禁通过，向量路可用真实 Chroma | 未写入项目 pyproject/uv.lock；SDK 运行环境仍未装 chromadb，默认走 auto 降级 |
+| 2026-12-01 | T26 性能基线 | `feature/t26-27-baseline-consistency` | 新增 `tests/sdk/retrieval/bench_retrieval_baseline.py`（argparse + 线性插值 percentile + 合成 ≥5k `.py` 仓；原生 `os.walk` 全盘子串扫描 vs `IndexManager.search` 融合对照；输出检索 P50/P95、首次建索引、单文件增量、索引体积比与向量路缺口根因） | 5002 文件 × 24 查询 × 10 次：检索 P95 融合 36.08ms ≤ 2000ms **达标**；增量 1 文件 P95 3552ms > 500ms **不达标**；体积比 4.74× > 2.5× **不达标**；详见下文「T26 实测对照」 | 向量路未纳入，实际为两路（词法 FTS5 + 图）；登记缺陷 D1–D3（见下文），核心逻辑未改 |
+| 2026-12-01 | T27 一致性/降级/自愈 | `feature/t26-27-baseline-consistency` | 新增 `tests/sdk/retrieval/test_consistency_recovery.py`：删除源文件、`git checkout` 回滚、manifest 删除/截断重建、FTS db 截断报错、FTS db 删除的 xfail 缺口、chromadb 缺失降级、plain 未登记拒绝/已登记可用 | `pytest tests/sdk/retrieval/ -q` **76 passed, 1 xfailed**；`ruff check` 全过；五类场景四类自愈/明确降级通过，FTS db 删除为已知缺口（xfail strict=False） | 缺陷 D4：删除 `lexical.sqlite` 后 ensure 不重索引，status=ready 但 search 静默为空；仅登记未修核心 |
+## T26 实测对照
+
+**测试条件**：合成 5002 个 `.py` 文件仓（`src/pkg/mod0000.py`…，前 1200 个模块构成 import 依赖链），固定 24 条查询 × 10 次重复，`hybrid` 融合 `top_k=10`。原生基准为 `os.walk` 枚举后逐文件子串扫描（等价无 `rg` 时 grep 的 Python 回退），不建索引。
+
+**向量路未纳入的根因**（实际仅两路：词法 FTS5 + 图）：① 运行环境未安装 `chromadb`，`auto` 后端回退为内存实现；② `SILICONFLOW_API_KEY` 未配置，`NullEmbedder` 不产生向量；③ 基准脚本离线运行，未注入远程 Embedder。故表中「融合」为两路融合，非三路，数据不作向量路推断。
+
+### 检索耗时（原生全盘扫描 vs 融合）
+
+| 指标 | 基准：原生全盘 | 实验组：融合两路 | Δ（融合−原生） | 目标 | 结论 |
+|---|---|---|---|---|---|
+| 检索 P50 | 2370.85 ms | 3.73 ms | −2367.12 ms | — | 融合单次快约 636× |
+| 检索 P95 | 4675.53 ms | 36.08 ms | −4639.45 ms | ≤ 2000 ms | **达标** |
+| glob 枚举 P50 | 千级 ms 量级（`os.walk`） | — | — | — | 仅作原生参照 |
+
+### 索引指标
+
+| 指标 | 实测 | 目标 | 结论 |
+|---|---|---|---|
+| 首次建索引 | 436.6 s（≈ 7.3 min） | — | 受缺陷 D1 拖累，见下 |
+| 增量 1 文件 P50 / P95 | 2982 ms / 3552 ms | ≤ 500 ms | **不达标** |
+| 索引体积比（index/source） | 4.74× | ≤ 2.5× | **不达标** |
+
+索引体积构成：`graph.json` 4.5 MB + `lexical.sqlite` 4.8 MB + `filelist.db` 1.3 MB。
+
+### 小规模冒烟（脚本可跑通验证，非正式基线）
+
+`--files 300 --reps 3`：检索 P50 129.97 / 3.36 ms，P95 159.26 / 6.79 ms；首次建索引 10206 ms；增量 P50/P95 388 / 560 ms；体积比 5.28×；通道 lexical+graph（vector `unavailable`）。增量耗时随文件总数下降（388ms vs 2982ms），与缺陷 D2「增量≈全量枚举」一致。
+
+### 已登记缺陷（仅登记，未改检索核心）
+
+- **D1（严重）**：`graph.py` 的 `_retry_unresolved` 每次 `add_file` 全量重试未解析引用，且 `_match_module_file` 每次全量 `set(self.files())`；遇悬空导入（如 `import os`）呈 O(N²)，拖慢全量建索引。
+- **D2**：`update(changed_paths=[1 文件])` 仍先全量 `enumerate_files` 并读全部文件探测，增量耗时≈全量枚举（≈2982 ms），单文件处理本身 <10 ms。
+- **D3**：索引体积超标，`graph.json` 以 `indent=2` 打印 nodes+edges+reverse_adj 为主因。
+- **D4**：删除 `lexical.sqlite` 后重开会重建空表，manifest 仍有效、`_probe_changes` 无变化 → `ensure()` 不重建，`status=ready` 但 `search` 为空（静默丢数据）；已用 `xfail(strict=False)` 固化，待核心修复。
+
+## T27 五类场景验收
+
+| # | 场景 | 用例 | 预期 | 实测结论 |
+|---|---|---|---|---|
+| 1 | 删除源文件 | `test_deleted_source_file_disappears_from_search_and_status` | 不再命中、`files_total/indexed` 下降 | 通过（`deleted=1`、search 空） |
+| 2 | `git checkout` 回滚 | `test_git_checkout_rollback_restores_hits_without_stale_snippet` | 命中恢复且无过期片段 | 通过（命中恢复、snippet 不含旧内容） |
+| 3a | manifest 删除 | `test_deleted_manifest_triggers_full_rebuild` | 自动全量重建、`ready` | 通过 |
+| 3b | manifest 截断 | `test_truncated_manifest_triggers_full_rebuild` | 损坏即重建、`ready` | 通过 |
+| 3c | FTS db 截断 | `test_truncated_fts_db_fails_loudly_instead_of_serving_stale` | 明确报错而非返回旧数据 | 通过（抛 `sqlite3.DatabaseError`） |
+| 3d | FTS db 删除 | `test_deleted_fts_db_should_rebuild_or_error` | 自愈或明确报错 | **xfail 缺口（D4）**，当前静默为空 |
+| 4 | chromadb 缺失 | `test_chromadb_missing_falls_back_to_memory_backend` / `test_chromadb_missing_degrades_to_lexical_and_graph` | 降级 memory / 词法+图，`degraded` 可见 | 通过（vector `unavailable`） |
+| 5 | plain 工作区 | `test_unregistered_plain_workspace_needs_project_dir` / `test_registered_plain_workspace_is_usable` | 未登记拒绝、已登记可用 | 通过（`NEEDS_PROJECT_DIR` / `plain` ready） |
+
+**门禁**：`pytest tests/sdk/retrieval/ -q` → `76 passed, 1 xfailed`；`ruff check tests/sdk/retrieval/` → `All checks passed!`。xfailed 仅对应 3d（D4）的已知缺口，非回归。
+
+**复跑**：
+
+```bash
+# 正式基线（约 7.3 min，勿在 CI 常规跑）
+LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
+  uv run python tests/sdk/retrieval/bench_retrieval_baseline.py
+
+# 冒烟（仅验证脚本可跑通）
+LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
+  uv run python tests/sdk/retrieval/bench_retrieval_baseline.py --files 300 --reps 3
+```
