@@ -157,6 +157,7 @@ export { HttpClient, HttpError, isHttpError } from './client/http-client';
 export { HooksClient } from './client/hooks-client';
 export { MCPClient } from './client/mcp-client';
 export { WorkspacesClient } from './client/workspaces-client';
+export { RetrievalClient } from './client/retrieval-client';
 export {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -325,6 +326,24 @@ export type {
   WorkspaceItem,
   WorkspaceParentItem,
 } from './client/workspaces-client';
+export type {
+  RetrievalCancelResponse,
+  RetrievalChannelStates,
+  RetrievalClientOptions,
+  RetrievalEnsureRequest,
+  RetrievalImpactEntry,
+  RetrievalImpactQuery,
+  RetrievalImpactResponse,
+  RetrievalIndexState,
+  RetrievalIndexStatus,
+  RetrievalRebuildRequest,
+  RetrievalRebuildResponse,
+  RetrievalSearchHit,
+  RetrievalSearchMode,
+  RetrievalSearchOptions,
+  RetrievalSearchRequest,
+  RetrievalSearchResponse,
+} from './client/retrieval-client';
 export type { AgentServerFeatureRequirement } from './client/agent-server-compatibility';
 export type {
   AgentServerArchiveQuery,
@@ -530,6 +549,7 @@ import { HttpClient, HttpError, isHttpError } from './client/http-client';
 import { HooksClient } from './client/hooks-client';
 import { MCPClient } from './client/mcp-client';
 import { WorkspacesClient } from './client/workspaces-client';
+import { RetrievalClient } from './client/retrieval-client';
 import {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -585,6 +605,7 @@ export default {
   HooksClient,
   MCPClient,
   WorkspacesClient,
+  RetrievalClient,
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
   AgentServerVersionError,
