@@ -196,7 +196,18 @@ def test_partial_fts_data_loss_triggers_full_rebuild(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(_paths(repo) / "lexical.sqlite"))
     try:
         with conn:
-            conn.execute("DELETE FROM chunks WHERE relpath = ?", ("alpha.py",))
+            rowids = [
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT chunk_id FROM chunk_meta WHERE relpath = ?", ("alpha.py",)
+                )
+            ]
+            assert rowids, "chunk_meta 应记录 alpha.py 的行区间"
+            # contentless 表只能按 rowid 删除，按列删除是静默无效的。
+            conn.executemany(
+                "DELETE FROM chunks WHERE rowid = ?", [(r,) for r in rowids]
+            )
+            conn.execute("DELETE FROM chunk_meta WHERE relpath = ?", ("alpha.py",))
     finally:
         conn.close()
 

@@ -30,7 +30,7 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
 )
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -730,6 +730,58 @@ class IndexManager:
                 degraded=None,
             )
 
+        results, degraded, stale = self._search_once(
+            query, mode=mode, top_k=top_k, path_filter=path_filter
+        )
+
+        # 回源发现的 stale 文件：必须退出 _guard() 后再同步增量重建（filelock
+        # 不可重入），否则会自锁。整次检索最多重建重搜 1 轮；仍 stale 则清空
+        # 可疑片段并降级返回，绝不无限循环。
+        if stale:
+            try:
+                self.update(changed_paths=stale)
+            except Exception as exc:  # noqa: BLE001 - 刷新失败不得中断检索
+                logger.warning(
+                    "检索回源发现 stale，但当场重建失败：paths=%s error=%s",
+                    stale,
+                    exc,
+                )
+                results = _blank_stale_snippets(results, stale)
+                degraded = _merge_reason(
+                    degraded, f"stale: refresh failed ({len(stale)} path(s))"
+                )
+            else:
+                results, degraded, still_stale = self._search_once(
+                    query, mode=mode, top_k=top_k, path_filter=path_filter
+                )
+                if still_stale:
+                    results = _blank_stale_snippets(results, still_stale)
+                    degraded = _merge_reason(
+                        degraded,
+                        f"stale: refresh incomplete ({len(still_stale)} path(s))",
+                    )
+
+        return SearchResponse(
+            query=query,
+            mode=mode,
+            took_ms=_elapsed_ms(started),
+            results=results,
+            degraded=degraded,
+        )
+
+    def _search_once(
+        self,
+        query: str,
+        *,
+        mode: str,
+        top_k: int,
+        path_filter: str | None,
+    ) -> tuple[list[SearchHit], str | None, list[str]]:
+        """在 ``_guard()`` 内完成一次纯读检索。
+
+        Returns:
+            ``(结果, 降级原因, 需回源重建的 stale 路径)``；stale 路径已去重排序。
+        """
         with self._guard():
             self._require_open()
             rankings: dict[str, list[str]] = {}
@@ -771,16 +823,10 @@ class IndexManager:
                 if len(results) >= top_k:
                     break
 
+            stale = self.stale_paths(results) if results else []
             if results:
-                self._schedule_stale_refresh(results)
-
-        return SearchResponse(
-            query=query,
-            mode=mode,
-            took_ms=_elapsed_ms(started),
-            results=results,
-            degraded=degraded,
-        )
+                self._schedule_stale_refresh(results, stale=stale)
+            return results, degraded, stale
 
     def _vector_search(
         self, query: str, top_k: int
@@ -848,10 +894,7 @@ class IndexManager:
         else:
             symbol = _as_str(meta, "symbol")
         if lexical is not None:
-            snippet = lexical.body
-            truncated = len(snippet) > DEFAULT_MAX_CHARS
-            if truncated:
-                snippet = snippet[:DEFAULT_MAX_CHARS]
+            snippet, truncated = self._read_snippet(relpath, start_line, end_line)
         else:
             snippet = _as_str(meta, "snippet") or ""
             truncated = bool(meta.get("truncated")) if meta is not None else False
@@ -920,19 +963,27 @@ class IndexManager:
                 stale.add(hit.path)
         return sorted(stale)
 
-    def _schedule_stale_refresh(self, hits: Sequence[SearchHit]) -> None:
-        """命中 stale 时合并到去抖后台任务定向刷新；任何失败都只记日志。"""
+    def _schedule_stale_refresh(
+        self,
+        hits: Sequence[SearchHit],
+        *,
+        stale: Sequence[str] | None = None,
+    ) -> None:
+        """命中 stale 时合并到去抖后台任务定向刷新；任何失败都只记日志。
+
+        ``stale`` 已由调用方算好时直接复用，避免重复加载文件清单。
+        """
         try:
-            stale = self.stale_paths(hits)
+            resolved = list(stale) if stale is not None else self.stale_paths(hits)
         except Exception as exc:  # noqa: BLE001 - 校验失败不得影响检索
             logger.warning("命中 stale 校验失败（已忽略）：error=%s", exc)
             return
-        if not stale:
+        if not resolved:
             return
         with self._stale_lock:
             if self._closed:
                 return
-            self._stale_pending.update(stale)
+            self._stale_pending.update(resolved)
             if self._stale_timer is not None:
                 self._stale_timer.cancel()
             timer = threading.Timer(STALE_REFRESH_DEBOUNCE_SECONDS, self._refresh_stale)
@@ -1453,6 +1504,28 @@ class RetrievalTriggerController:
             self._manager_resolved = True
             self._manager = manager
             return self._manager
+
+
+def _merge_reason(existing: str | None, extra: str) -> str:
+    """合并降级原因，保留已有信息（例如向量通道不可用）。"""
+    return f"{existing}; {extra}" if existing else extra
+
+
+def _blank_stale_snippets(
+    hits: Sequence[SearchHit], stale: Sequence[str]
+) -> list[SearchHit]:
+    """清空 stale 路径上来自词法的片段，避免返回按旧行号切出的错误正文。
+
+    contentless 索引只存行区间，正文按行号回源；若刷新未成功，行号可能已过期，
+    此时宁可返回空片段也不返回错位内容。向量通道自带的片段不在此列。
+    """
+    stale_paths = set(stale)
+    return [
+        replace(hit, snippet="", truncated=False)
+        if hit.path in stale_paths and "lexical" in hit.sources
+        else hit
+        for hit in hits
+    ]
 
 
 def _as_str(meta: dict[str, object] | None, key: str) -> str | None:

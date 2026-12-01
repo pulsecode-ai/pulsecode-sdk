@@ -20,7 +20,9 @@ from pydantic import BaseModel, ValidationError
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-ALGO_VERSION = 1
+# 3：词法索引 contentless + chunk_meta(ext_id 存 BLOB、无 ext 索引、relpath
+# UNINDEXED)，旧索引需全量重建。
+ALGO_VERSION = 3
 
 ChannelState = Literal["ok", "unavailable", "degraded", "pending"]
 ManifestMode = Literal["git", "worktree", "plain"]

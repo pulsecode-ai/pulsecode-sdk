@@ -1,5 +1,6 @@
 """T11 FTS5 词法索引与 T12 增量接入接口的单元测试。"""
 
+import sqlite3
 from pathlib import Path
 
 from openhands.sdk.retrieval.chunking import Chunk, make_chunk_id
@@ -44,7 +45,8 @@ def test_search_hits_and_bm25_order(tmp_path: Path) -> None:
         assert hits[0].chunk_id == rich.chunk_id
         assert hits[0].score <= hits[1].score
         assert hits[0].start_line == 1
-        assert hits[0].body == "alpha alpha alpha beta"
+        # contentless 不落正文，命中需由检索层回源填充。
+        assert hits[0].body is None
 
 
 def test_reindex_file_is_idempotent(tmp_path: Path) -> None:
@@ -120,3 +122,67 @@ def test_reopen_persists_index(tmp_path: Path) -> None:
         assert len(reopened.search("alpha")) == 1
     finally:
         reopened.close()
+
+
+def test_contentless_table_does_not_store_body(tmp_path: Path) -> None:
+    """contentless 表里 SELECT body 恒为 NULL，正文不落盘。"""
+    db_path = tmp_path / "nested" / "lexical.sqlite"
+    with LexicalIndex.open(db_path) as index:
+        index.index_chunks([_chunk("a.py", 1, "durable body needle")])
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT body FROM chunks").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(None,)]
+
+
+def test_chunk_meta_rowid_aligns_with_fts_rowid(tmp_path: Path) -> None:
+    """chunk_meta.chunk_id 与 FTS5 rowid 一一对应，ext_id 保留原块标识。"""
+    db_path = tmp_path / "nested" / "lexical.sqlite"
+    first = _chunk("a.py", 1, "alpha one")
+    second = _chunk("a.py", 5, "alpha two")
+    with LexicalIndex.open(db_path) as index:
+        index.reindex_file("a.py", [first, second])
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        meta = dict(conn.execute("SELECT chunk_id, ext_id FROM chunk_meta"))
+        fts_rowids = {int(row[0]) for row in conn.execute("SELECT rowid FROM chunks")}
+        assert set(meta) == fts_rowids
+        # ext_id 以 20 字节 sha1 原值存 BLOB，读取时再还原为 hex str。
+        assert all(
+            isinstance(blob, bytes) and len(blob) == 20 for blob in meta.values()
+        )
+        assert {bytes(blob).hex() for blob in meta.values()} == {
+            first.chunk_id,
+            second.chunk_id,
+        }
+    finally:
+        conn.close()
+
+
+def test_delete_file_removes_meta_and_fts_by_relpath(tmp_path: Path) -> None:
+    """按 relpath 删除时双表同步清理，且不影响其它文件。"""
+    db_path = tmp_path / "nested" / "lexical.sqlite"
+    a1 = _chunk("a.py", 1, "needle alpha one")
+    a2 = _chunk("a.py", 7, "needle alpha two")
+    b1 = _chunk("b.py", 1, "needle beta")
+    with LexicalIndex.open(db_path) as index:
+        index.reindex_file("a.py", [a1, a2])
+        index.reindex_file("b.py", [b1])
+
+        removed = index.delete_file("a.py")
+
+        assert removed == 2
+        assert index.count() == 1
+        assert [hit.relpath for hit in index.search("needle")] == ["b.py"]
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        remaining = [row[0] for row in conn.execute("SELECT relpath FROM chunk_meta")]
+        assert remaining == ["b.py"]
+        assert conn.execute("SELECT count(*) FROM chunks").fetchone() == (1,)
+    finally:
+        conn.close()

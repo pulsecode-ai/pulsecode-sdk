@@ -1,7 +1,6 @@
 """T08/T12/T16/T19 索引管理器的编排测试。"""
 
 import subprocess
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -205,8 +204,54 @@ def test_stale_paths_is_empty_when_unchanged(manager: IndexManager) -> None:
     assert manager.stale_paths(hits) == []
 
 
-def test_search_async_refreshes_stale_hits(manager: IndexManager, repo: Path) -> None:
-    """检索命中 stale 文件后，后台去抖刷新使新内容可被后续检索命中。"""
+def test_search_rebuilds_changed_file_and_returns_new_lines(
+    manager: IndexManager, repo: Path
+) -> None:
+    """索引后改文件：search 当场重建该文件，并返回重建后的新行内容。"""
+    manager.ensure()
+    before = manager.search("alphaneedle").results
+    assert before
+    old_start = before[0].start_line
+
+    (repo / "alpha.py").write_text(
+        '"""Alpha module."""\n\n# prepended note one\n# prepended note two\n\n'
+        'def alpha_function() -> str:\n    return "alphaneedle"\n',
+        encoding="utf-8",
+    )
+
+    response = manager.search("alphaneedle")
+
+    assert [hit.path for hit in response.results] == ["alpha.py"]
+    hit = response.results[0]
+    # 行号随文件内容前移而更新，且片段对应当前磁盘内容。
+    assert hit.start_line != old_start
+    assert "alphaneedle" in hit.snippet
+    lines = (repo / "alpha.py").read_text(encoding="utf-8").splitlines()
+    assert hit.start_line <= len(lines)
+    region = "\n".join(lines[hit.start_line - 1 : hit.end_line])
+    assert "alphaneedle" in region
+    assert response.degraded is None or "stale" not in response.degraded
+
+
+def test_search_after_file_deletion_drops_hit(
+    manager: IndexManager, repo: Path
+) -> None:
+    """索引后删文件：无需显式 update，search 回源发现缺失即删并停止命中。"""
+    manager.ensure()
+    assert manager.search("betaneedle").results
+
+    (repo / "beta.py").unlink()
+
+    response = manager.search("betaneedle")
+
+    assert response.results == []
+    assert [hit.path for hit in manager.search("alphaneedle").results] == ["alpha.py"]
+
+
+def test_search_synchronously_refreshes_stale_content(
+    manager: IndexManager, repo: Path
+) -> None:
+    """检索发现 stale 时当场重建：旧词立即消失，新词立即命中，无需等待后台。"""
     manager.ensure()
     assert manager.search("alphaneedle").results
 
@@ -215,15 +260,8 @@ def test_search_async_refreshes_stale_hits(manager: IndexManager, repo: Path) ->
         '    return "stale-auto-needle"\n',
         encoding="utf-8",
     )
-    # 首次检索仍从旧索引召回旧词，命中后调度后台定向刷新。
-    assert manager.search("alphaneedle").results
 
-    deadline = time.monotonic() + 5.0
-    refreshed = False
-    while time.monotonic() < deadline:
-        response = manager.search("stale-auto-needle")
-        if response.results and response.results[0].path == "alpha.py":
-            refreshed = True
-            break
-        time.sleep(0.05)
-    assert refreshed, "stale 命中后的后台定向刷新未生效"
+    assert manager.search("alphaneedle").results == []
+    refreshed = manager.search("stale-auto-needle").results
+    assert [hit.path for hit in refreshed] == ["alpha.py"]
+    assert "stale-auto-needle" in refreshed[0].snippet
