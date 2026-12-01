@@ -33,6 +33,8 @@ class IndexStats(BaseModel):
     files_indexed: int = 0
     files_pending: int = 0
     size_bytes: int = 0
+    # 词法通道的块总数；用于重开索引时识别 FTS 数据被删除/截断。
+    lexical_chunks: int = 0
 
 
 class ChannelStates(BaseModel):

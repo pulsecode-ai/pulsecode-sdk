@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS files (
   indexed_at  TEXT NOT NULL
 )
 """
-_CREATE_INDEX = "CREATE INDEX IF NOT EXISTS files_sha ON files(sha256)"
+
 
 _UPSERT = """
 INSERT INTO files (relpath, mtime_ns, size, sha256, lang, chunk_count, indexed_at)
@@ -134,7 +134,7 @@ class FileHashIndex:
 
     @classmethod
     def open(cls, db_path: Path) -> "FileHashIndex":
-        """建父目录、``files`` 表与 ``files_sha`` 索引后返回实例。"""
+        """建父目录与 ``files`` 表后返回实例。"""
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         index = cls(path)
@@ -142,7 +142,6 @@ class FileHashIndex:
         try:
             with conn:
                 conn.execute(_CREATE_TABLE)
-                conn.execute(_CREATE_INDEX)
         except BaseException:
             index.close()
             raise
@@ -237,6 +236,68 @@ class FileHashIndex:
             self._db_path,
             len(candidates),
             counts,
+        )
+        return resolved
+
+    def diff_paths(
+        self,
+        candidates: Mapping[str, CandidateFile],
+        relpaths: Sequence[str],
+        *,
+        root: Path,
+        hasher: Callable[[Path], str] = hash_file,
+    ) -> list[FileChange]:
+        """只比对显式给出的路径，不把其它清单记录误判为删除。
+
+        与 :meth:`diff` 的区别：``diff`` 以"候选全集"推导删除，而这里以
+        ``relpaths`` 为全集——未出现在 ``candidates`` 中的路径（文件已删除
+        或被过滤规则排除）仅在该路径已有记录时判定为 ``DELETE``。
+        """
+        records = self.load()
+        changes: list[FileChange] = []
+        seen: set[str] = set()
+
+        for relpath in relpaths:
+            if relpath in seen:
+                continue
+            seen.add(relpath)
+            candidate = candidates.get(relpath)
+            record = records.get(relpath)
+            if candidate is None:
+                if record is not None:
+                    changes.append(
+                        FileChange(
+                            kind=ChangeKind.DELETE,
+                            relpath=relpath,
+                            size=record.size,
+                            mtime_ns=record.mtime_ns,
+                        )
+                    )
+                continue
+            if record is None:
+                kind = ChangeKind.ADD
+            elif (
+                record.size == candidate.size and record.mtime_ns == candidate.mtime_ns
+            ):
+                kind = ChangeKind.SKIP
+            else:
+                kind = ChangeKind.CANDIDATE
+            changes.append(
+                FileChange(
+                    kind=kind,
+                    relpath=candidate.relpath,
+                    size=candidate.size,
+                    mtime_ns=candidate.mtime_ns,
+                )
+            )
+
+        resolved = [self._resolve(change, records, root, hasher) for change in changes]
+        resolved.sort(key=lambda change: change.relpath)
+        logger.info(
+            "显式路径变更检测完成：db=%s paths=%d %s",
+            self._db_path,
+            len(seen),
+            _count_kinds(resolved),
         )
         return resolved
 

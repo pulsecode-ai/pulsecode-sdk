@@ -125,6 +125,19 @@ class LexicalIndex:
             if chunks:
                 conn.executemany(_INSERT_SQL, [self._row(chunk) for chunk in chunks])
 
+    def reindex_files(self, items: Sequence[tuple[str, Sequence[Chunk]]]) -> None:
+        """在同一事务内批量重写多个文件；失败整体回滚。"""
+        if not items:
+            return
+        conn = self._require_conn()
+        with conn:
+            for relpath, chunks in items:
+                conn.execute("DELETE FROM chunks WHERE relpath = ?", (relpath,))
+                if chunks:
+                    conn.executemany(
+                        _INSERT_SQL, [self._row(chunk) for chunk in chunks]
+                    )
+
     def delete_file(self, relpath: str) -> int:
         """删除某文件的全部块，返回删除行数。"""
         conn = self._require_conn()

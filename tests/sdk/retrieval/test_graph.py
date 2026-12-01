@@ -129,3 +129,40 @@ def test_roundtrip_and_symbol_removal_needs_check() -> None:
     assert ("a.py", 1, True) in [
         (item.relpath, item.hops, item.needs_check) for item in after.upstream
     ]
+
+
+def test_to_dict_omits_derived_reverse_adjacency() -> None:
+    """序列化只落盘 nodes/edges，反向邻接由 from_dict 从边重建。"""
+    graph = DependencyGraph()
+    graph.add_file("a.py", "import b\n")
+    graph.add_file("b.py", "value = 1\n")
+
+    payload = graph.to_dict()
+
+    assert set(payload) == {"nodes", "edges"}
+    loaded = DependencyGraph.from_dict(payload)
+    assert loaded.impact("b.py") == graph.impact("b.py")
+
+
+def test_pending_import_is_retried_only_for_later_module_files() -> None:
+    """悬空导入在目标模块后来加入时被解析，且不影响既有的正常边。"""
+    graph = DependencyGraph()
+    graph.add_file("a.py", "import os\nfrom . import target\n")
+    graph.add_file("other.py", "import os\n")
+
+    assert ("a.py", "target.py", "imports") not in _edges(graph)
+
+    graph.add_file("target.py", "value = 1\n")
+
+    assert ("a.py", "target.py", "imports") in _edges(graph)
+    assert graph.edge_count() == 1
+
+
+def test_relative_package_init_resolves_pending_import() -> None:
+    """``from .pkg import thing`` 在 ``pkg/__init__.py`` 加入后解析到文件节点。"""
+    graph = DependencyGraph()
+    graph.add_file("src/a.py", "from .pkg import thing\n")
+
+    graph.add_file("src/pkg/__init__.py", '"""Package."""\n')
+
+    assert ("src/a.py", "src/pkg/__init__.py", "imports") in _edges(graph)

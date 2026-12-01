@@ -39,7 +39,11 @@ from typing import Any, Literal
 from filelock import FileLock
 
 from openhands.sdk.retrieval.chunking import DEFAULT_MAX_CHARS, Chunk, chunk_file
-from openhands.sdk.retrieval.file_enum import enumerate_files
+from openhands.sdk.retrieval.file_enum import (
+    EnumerationResult,
+    classify_paths,
+    enumerate_files,
+)
 from openhands.sdk.retrieval.file_hash_index import (
     ChangeKind,
     FileChange,
@@ -266,7 +270,8 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+            encoding="utf-8",
         )
         os.replace(tmp, path)
     finally:
@@ -401,19 +406,41 @@ class IndexManager:
                 embedding_dim=self._embedding_dim_name(),
             )
             try:
-                if action is RebuildAction.FULL:
-                    self._reset_indexes()
-                    self._run_update(self._bundle, None, base_dir=self._paths.root)
-                elif action is RebuildAction.VECTOR_ONLY:
-                    self._reset_indexes()
-                    self._run_update(self._bundle, None, base_dir=self._paths.root)
-                elif self._probe_changes():
-                    self._run_update(self._bundle, None, base_dir=self._paths.root)
+                enumeration = self._ensure_index(manifest, action)
                 self._last_error = None
             except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
+                enumeration = None
                 self._last_error = str(exc)
                 logger.exception("ensure 失败：root=%s", self._project_root.root)
-            return self.status()
+            return self._build_status(enumeration)
+
+    def _ensure_index(
+        self, manifest: IndexManifest | None, action: RebuildAction
+    ) -> EnumerationResult | None:
+        """执行 ensure 决定的动作，返回本次全量枚举（若有）。"""
+        if action is RebuildAction.FULL or action is RebuildAction.VECTOR_ONLY:
+            self._reset_indexes()
+            _, enumeration = self._run_update(
+                self._bundle, None, base_dir=self._paths.root
+            )
+            return enumeration
+        if self._backend_lost_data(manifest):
+            # manifest 有效但索引后端数据被删除/截断：全量重建自愈。
+            logger.warning(
+                "索引后端数据与 manifest 不一致，触发全量重建：root=%s",
+                self._project_root.root,
+            )
+            self._reset_indexes()
+            _, enumeration = self._run_update(
+                self._bundle, None, base_dir=self._paths.root
+            )
+            return enumeration
+        if self._probe_changes():
+            _, enumeration = self._run_update(
+                self._bundle, None, base_dir=self._paths.root
+            )
+            return enumeration
+        return None
 
     def update(self, changed_paths: Sequence[str] | None = None) -> UpdateResult:
         """按增量方式更新索引。
@@ -424,7 +451,7 @@ class IndexManager:
         with self._guard():
             self._require_open()
             try:
-                result = self._run_update(
+                result, _ = self._run_update(
                     self._bundle, changed_paths, base_dir=self._paths.root
                 )
                 self._last_error = None
@@ -440,23 +467,36 @@ class IndexManager:
         changed_paths: Sequence[str] | None,
         *,
         base_dir: Path,
-    ) -> UpdateResult:
-        """在已持有锁的前提下执行一次增量更新。"""
-        started = time.perf_counter()
-        enumeration = enumerate_files(self._project_root)
-        candidates = enumeration.files
-        allowed: set[str] | None = None
-        if changed_paths is not None:
-            allowed = {self._normalize_relpath(relpath) for relpath in changed_paths}
+    ) -> tuple[UpdateResult, EnumerationResult | None]:
+        """在已持有锁的前提下执行一次增量更新。
 
-        changes = bundle.fh.diff(candidates, root=self._workdir)
-        if allowed is not None:
-            changes = [change for change in changes if change.relpath in allowed]
+        Returns:
+            更新统计，以及本次全量枚举结果（显式 ``changed_paths`` 时为
+            ``None``，因为那只是候选全集的一个子集）。
+        """
+        started = time.perf_counter()
+        if changed_paths is None:
+            enumeration = enumerate_files(self._project_root)
+            candidates = enumeration.files
+            changes = bundle.fh.diff(candidates, root=self._workdir)
+            candidates_count: int | None = len(candidates)
+        else:
+            explicit = list(
+                dict.fromkeys(
+                    self._normalize_relpath(relpath) for relpath in changed_paths
+                )
+            )
+            enumeration = classify_paths(self._project_root, explicit)
+            candidates = enumeration.files
+            candidate_map = {candidate.relpath: candidate for candidate in candidates}
+            changes = bundle.fh.diff_paths(candidate_map, explicit, root=self._workdir)
+            candidates_count = None
 
         counts = {"added": 0, "modified": 0, "deleted": 0, "touched": 0, "skipped": 0}
         applied: list[FileChange] = []
         records: dict[str, FileRecord] = {}
         affected: set[str] = set()
+        lexical_batches: list[tuple[str, list[Chunk]]] = []
         indexed_at = _utc_now()
 
         for change in changes:
@@ -494,7 +534,7 @@ class IndexManager:
                 continue
 
             chunks = chunk_file(change.relpath, text)
-            bundle.lexical.reindex_file(change.relpath, chunks)
+            lexical_batches.append((change.relpath, chunks))
             bundle.graph.remove_file(change.relpath)
             bundle.graph.add_file(change.relpath, text)
             if self._vector_available():
@@ -517,11 +557,12 @@ class IndexManager:
                 counts["modified"] += 1
                 self._extend_affected(bundle, change.relpath, affected)
 
+        bundle.lexical.reindex_files(lexical_batches)
         bundle.fh.apply(applied, records)
         _write_json_atomic(base_dir / _GRAPH_FILENAME, bundle.graph.to_dict())
 
         self._write_manifest(
-            bundle, candidates_count=len(candidates), base_dir=base_dir
+            bundle, candidates_count=candidates_count, base_dir=base_dir
         )
         result = UpdateResult(
             added=counts["added"],
@@ -542,7 +583,7 @@ class IndexManager:
             result.skipped,
             result.took_ms,
         )
-        return result
+        return result, enumeration if changed_paths is None else None
 
     def _delete_file(self, bundle: _Bundle, relpath: str) -> None:
         bundle.lexical.delete_file(relpath)
@@ -610,7 +651,7 @@ class IndexManager:
             affected.add(item.relpath)
 
     def _write_manifest(
-        self, bundle: _Bundle, *, candidates_count: int, base_dir: Path
+        self, bundle: _Bundle, *, candidates_count: int | None, base_dir: Path
     ) -> None:
         manifest = load_manifest(base_dir / _MANIFEST_FILENAME)
         if manifest is None:
@@ -633,11 +674,17 @@ class IndexManager:
             graph="ok",
             vector="ok" if self._vector_available() else "unavailable",
         )
+        if candidates_count is None:
+            # 定向增量不枚举全量，沿用清单里的候选总数；无清单时退回已索引数。
+            files_total = manifest.stats.files_total or bundle.fh.count()
+        else:
+            files_total = candidates_count
         manifest.stats = IndexStats(
-            files_total=candidates_count,
+            files_total=files_total,
             files_indexed=bundle.fh.count(),
             files_pending=0,
             size_bytes=_dir_size(base_dir),
+            lexical_chunks=bundle.lexical.count(),
         )
         manifest.updated_at = _utc_now()
         write_manifest(base_dir / _MANIFEST_FILENAME, manifest)
@@ -917,63 +964,68 @@ class IndexManager:
         """返回当前索引的状态快照。"""
         with self._guard():
             self._require_open()
-            manifest = load_manifest(self._paths.manifest)
-            enumeration = enumerate_files(self._project_root)
-            records = self._bundle.fh.load()
-            indexed_in_candidates = sum(
-                1 for candidate in enumeration.files if candidate.relpath in records
-            )
-            files_pending = len(enumeration.files) - indexed_in_candidates
-            files_skipped = sum(enumeration.skipped.values())
-            head, _ = self._current_identity()
-            head_changed = (
-                manifest is not None
-                and manifest.git_head is not None
-                and head is not None
-                and manifest.git_head != head
-            )
-            if self._rebuilding:
-                state = IndexState.BUILDING.value
-            elif manifest is None:
-                state = IndexState.ABSENT.value
-            elif self._last_error is not None:
-                state = IndexState.ERROR.value
-            elif files_pending > 0:
-                state = IndexState.STALE.value
-            else:
-                state = IndexState.READY.value
+            return self._build_status(None)
 
-            return IndexStatus(
-                workspace=str(self._working_dir),
-                project_root=str(self._project_root.root),
-                mode=self._project_root.mode,
-                state=state,
-                files_total=len(enumeration.files),
-                files_indexed=self._bundle.fh.count(),
-                files_pending=max(0, files_pending),
-                files_skipped=files_skipped,
-                size_bytes=_dir_size(self._paths.root),
-                schema_version=(
-                    manifest.schema_version if manifest is not None else SCHEMA_VERSION
-                ),
-                algo_version=(
-                    manifest.algo_version if manifest is not None else ALGO_VERSION
-                ),
-                embedding_model=(
-                    manifest.embedding_model
-                    if manifest is not None
-                    else self._embedding_model_name()
-                ),
-                channels=(
-                    manifest.channels.model_dump()
-                    if manifest is not None
-                    else ChannelStates().model_dump()
-                ),
-                gitignore=self._gitignore,
-                updated_at=manifest.updated_at if manifest is not None else "",
-                last_error=self._last_error,
-                head_changed=head_changed,
-            )
+    def _build_status(self, enumeration: EnumerationResult | None) -> IndexStatus:
+        """构造状态快照；``enumeration`` 非空时复用同一次全量枚举结果。"""
+        manifest = load_manifest(self._paths.manifest)
+        if enumeration is None:
+            enumeration = enumerate_files(self._project_root)
+        records = self._bundle.fh.load()
+        indexed_in_candidates = sum(
+            1 for candidate in enumeration.files if candidate.relpath in records
+        )
+        files_pending = len(enumeration.files) - indexed_in_candidates
+        files_skipped = sum(enumeration.skipped.values())
+        head, _ = self._current_identity()
+        head_changed = (
+            manifest is not None
+            and manifest.git_head is not None
+            and head is not None
+            and manifest.git_head != head
+        )
+        if self._rebuilding:
+            state = IndexState.BUILDING.value
+        elif manifest is None:
+            state = IndexState.ABSENT.value
+        elif self._last_error is not None:
+            state = IndexState.ERROR.value
+        elif files_pending > 0:
+            state = IndexState.STALE.value
+        else:
+            state = IndexState.READY.value
+
+        return IndexStatus(
+            workspace=str(self._working_dir),
+            project_root=str(self._project_root.root),
+            mode=self._project_root.mode,
+            state=state,
+            files_total=len(enumeration.files),
+            files_indexed=self._bundle.fh.count(),
+            files_pending=max(0, files_pending),
+            files_skipped=files_skipped,
+            size_bytes=_dir_size(self._paths.root),
+            schema_version=(
+                manifest.schema_version if manifest is not None else SCHEMA_VERSION
+            ),
+            algo_version=(
+                manifest.algo_version if manifest is not None else ALGO_VERSION
+            ),
+            embedding_model=(
+                manifest.embedding_model
+                if manifest is not None
+                else self._embedding_model_name()
+            ),
+            channels=(
+                manifest.channels.model_dump()
+                if manifest is not None
+                else ChannelStates().model_dump()
+            ),
+            gitignore=self._gitignore,
+            updated_at=manifest.updated_at if manifest is not None else "",
+            last_error=self._last_error,
+            head_changed=head_changed,
+        )
 
     def rebuild(self) -> IndexStatus:
         """在临时目录全量重建后整体替换；失败保留旧索引。"""
@@ -988,7 +1040,7 @@ class IndexManager:
                     shutil.rmtree(tmp_root)
                 tmp_root.mkdir(parents=True)
                 tmp_bundle = self._open_bundle(tmp_root)
-                result = self._run_update(tmp_bundle, None, base_dir=tmp_root)
+                result, _ = self._run_update(tmp_bundle, None, base_dir=tmp_root)
                 logger.info("临时索引构建完成：affected=%d", len(result.affected))
             except _Cancelled:
                 logger.info("重建已取消：root=%s", self._project_root.root)
@@ -1105,6 +1157,24 @@ class IndexManager:
     def _vector_dimension(self) -> int:
         dimension = self._embedding_dim_name()
         return dimension if dimension else DEFAULT_DIMENSION
+
+    def _backend_lost_data(self, manifest: IndexManifest | None) -> bool:
+        """manifest 标记已建索引，但清单/词法后端行数对不上。
+
+        删除 ``lexical.sqlite`` 后重开会重建空表，而 manifest 与文件清单仍
+        有效；若只看文件指纹会误判为"无变化"，导致 ``ready`` 但检索为空。
+        这里用持久化的行数核对，发现丢失时由 :meth:`ensure` 触发全量重建。
+        """
+        if manifest is None:
+            return False
+        stats = manifest.stats
+        if stats.files_indexed > 0 and self._bundle.fh.count() != stats.files_indexed:
+            return True
+        chunks = self._bundle.lexical.count()
+        if stats.lexical_chunks > 0:
+            return chunks != stats.lexical_chunks
+        # 旧版 manifest 未记录 chunk 数：已建文件却没有任何词法行，视为丢失。
+        return stats.files_indexed > 0 and chunks == 0
 
     def _probe_changes(self) -> bool:
         """只读 stat 的轻量快扫：是否与清单存在任何差异。"""
