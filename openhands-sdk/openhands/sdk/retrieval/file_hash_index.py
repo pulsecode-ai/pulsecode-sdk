@@ -126,7 +126,11 @@ class FileHashIndex:
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
-        self._conn: sqlite3.Connection | None = sqlite3.connect(self._db_path)
+        # 索引维护可在后台触发线程执行（见 IndexManager 的去抖刷新），
+        # 跨线程访问由调用方 IndexManager._guard() 的 RLock 串行化。
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            self._db_path, check_same_thread=False
+        )
 
     @classmethod
     def open(cls, db_path: Path) -> "FileHashIndex":

@@ -1,6 +1,7 @@
 """T08/T12/T16/T19 索引管理器的编排测试。"""
 
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -139,3 +140,53 @@ def test_search_blank_query_returns_empty(manager: IndexManager) -> None:
 
     assert response.results == []
     assert response.degraded is None
+
+
+def test_stale_paths_is_read_only(manager: IndexManager, repo: Path) -> None:
+    """stale 校验只读 mtime，不直接写索引（重复校验结果不变）。"""
+    manager.ensure()
+    hits = manager.search("alphaneedle").results
+    assert hits
+
+    (repo / "alpha.py").write_text(
+        '"""Alpha module."""\n\n\ndef alpha_function() -> str:\n'
+        '    return "stale-new-needle"\n',
+        encoding="utf-8",
+    )
+
+    assert manager.stale_paths(hits) == ["alpha.py"]
+    # 只读：再次校验仍报告同一 stale 路径，而不是被第一次校验更新掉。
+    assert manager.stale_paths(hits) == ["alpha.py"]
+
+
+def test_stale_paths_is_empty_when_unchanged(manager: IndexManager) -> None:
+    """未变更的命中不报告 stale。"""
+    manager.ensure()
+    hits = manager.search("alphaneedle").results
+    assert hits
+
+    assert manager.stale_paths(hits) == []
+
+
+def test_search_async_refreshes_stale_hits(manager: IndexManager, repo: Path) -> None:
+    """检索命中 stale 文件后，后台去抖刷新使新内容可被后续检索命中。"""
+    manager.ensure()
+    assert manager.search("alphaneedle").results
+
+    (repo / "alpha.py").write_text(
+        '"""Alpha module."""\n\n\ndef alpha_function() -> str:\n'
+        '    return "stale-auto-needle"\n',
+        encoding="utf-8",
+    )
+    # 首次检索仍从旧索引召回旧词，命中后调度后台定向刷新。
+    assert manager.search("alphaneedle").results
+
+    deadline = time.monotonic() + 5.0
+    refreshed = False
+    while time.monotonic() < deadline:
+        response = manager.search("stale-auto-needle")
+        if response.results and response.results[0].path == "alpha.py":
+            refreshed = True
+            break
+        time.sleep(0.05)
+    assert refreshed, "stale 命中后的后台定向刷新未生效"

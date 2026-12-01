@@ -15,6 +15,7 @@
 30s 超时）内串行执行，避免多进程/多线程同时改写同一份索引。
 """
 
+import atexit
 import json
 import logging
 import os
@@ -22,7 +23,12 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import (
+    Future,
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+)
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -82,6 +88,8 @@ from openhands.sdk.retrieval.vector import (
 logger = logging.getLogger(__name__)
 
 LOCK_TIMEOUT_SECONDS = 30.0
+# 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
+STALE_REFRESH_DEBOUNCE_SECONDS = 0.2
 
 
 class _ThreadState(threading.local):
@@ -311,6 +319,9 @@ class IndexManager:
         self._last_error: str | None = None
         self._vector_pending = 0
         self._chunk_ids_by_path: dict[str, set[str]] = {}
+        self._stale_lock = threading.Lock()
+        self._stale_timer: threading.Timer | None = None
+        self._stale_pending: set[str] = set()
         self._bundle = self._open_bundle(self._paths.root)
 
     # ------------------------------------------------------------------
@@ -362,6 +373,12 @@ class IndexManager:
 
     def close(self) -> None:
         """关闭全部索引并释放锁；重复调用安全。"""
+        with self._stale_lock:
+            timer = self._stale_timer
+            self._stale_timer = None
+            self._stale_pending.clear()
+        if timer is not None:
+            timer.cancel()
         with self._process_lock:
             if self._closed:
                 return
@@ -707,6 +724,9 @@ class IndexManager:
                 if len(results) >= top_k:
                     break
 
+            if results:
+                self._schedule_stale_refresh(results)
+
         return SearchResponse(
             query=query,
             mode=mode,
@@ -825,6 +845,70 @@ class IndexManager:
             body = body[:DEFAULT_MAX_CHARS]
             truncated = True
         return body, truncated
+
+    # ------------------------------------------------------------------
+    # stale 校验
+    # ------------------------------------------------------------------
+    def stale_paths(self, hits: Sequence[SearchHit]) -> list[str]:
+        """只读校验命中文件的 mtime/大小，返回与索引记录不一致的路径。
+
+        检索热路径只做 stat，不写索引；确需刷新时由 :meth:`search` 合并到
+        后台去抖任务，避免放大检索延迟或破坏只读语义。
+        """
+        records = self._bundle.fh.load()
+        stale: set[str] = set()
+        for hit in hits:
+            record = records.get(hit.path)
+            try:
+                stat = self._abs_path(hit.path).stat()
+            except OSError:
+                if record is not None:
+                    stale.add(hit.path)
+                continue
+            if (
+                record is None
+                or record.mtime_ns != stat.st_mtime_ns
+                or record.size != stat.st_size
+            ):
+                stale.add(hit.path)
+        return sorted(stale)
+
+    def _schedule_stale_refresh(self, hits: Sequence[SearchHit]) -> None:
+        """命中 stale 时合并到去抖后台任务定向刷新；任何失败都只记日志。"""
+        try:
+            stale = self.stale_paths(hits)
+        except Exception as exc:  # noqa: BLE001 - 校验失败不得影响检索
+            logger.warning("命中 stale 校验失败（已忽略）：error=%s", exc)
+            return
+        if not stale:
+            return
+        with self._stale_lock:
+            if self._closed:
+                return
+            self._stale_pending.update(stale)
+            if self._stale_timer is not None:
+                self._stale_timer.cancel()
+            timer = threading.Timer(STALE_REFRESH_DEBOUNCE_SECONDS, self._refresh_stale)
+            timer.daemon = True
+            self._stale_timer = timer
+        timer.start()
+
+    def _refresh_stale(self) -> None:
+        """后台定向刷新命中 stale 的文件。"""
+        with self._stale_lock:
+            self._stale_timer = None
+            paths = sorted(self._stale_pending)
+            self._stale_pending.clear()
+            if self._closed or not paths:
+                return
+        try:
+            self.update(changed_paths=paths)
+        except Exception as exc:  # noqa: BLE001 - 触发失败不得上抛
+            logger.warning(
+                "命中 stale 定向更新失败（已忽略）：paths=%s error=%s", paths, exc
+            )
+        else:
+            logger.info("命中 stale 已异步定向更新：paths=%s", paths)
 
     # ------------------------------------------------------------------
     # status / rebuild / cancel
@@ -1101,6 +1185,206 @@ class IndexManager:
                     self._file_lock.release()
 
 
+# ----------------------------------------------------------------------
+# 会话触发矩阵
+# ----------------------------------------------------------------------
+_TRIGGERS_ENV = "PULSECODE_RETRIEVAL_TRIGGERS"
+
+_SHARED_MANAGERS: dict[str, "IndexManager"] = {}
+_SHARED_MANAGERS_LOCK = threading.Lock()
+
+
+def open_shared_manager(working_dir: str | Path) -> "IndexManager":
+    """按项目根复用 :class:`IndexManager`。
+
+    会话触发的索引与 REST 检索应共享同一份打开状态，避免同一份索引被多个
+    线程/进程重复打开。管理器生命周期为进程级，进程退出时统一关闭。
+    """
+    resolved = Path(working_dir).resolve()
+    key = str(resolve_project_root(resolved).root)
+    with _SHARED_MANAGERS_LOCK:
+        manager = _SHARED_MANAGERS.get(key)
+        if manager is not None:
+            return manager
+    candidate = IndexManager.open(resolved)
+    with _SHARED_MANAGERS_LOCK:
+        existing = _SHARED_MANAGERS.get(key)
+        if existing is not None:
+            candidate.close()
+            return existing
+        _SHARED_MANAGERS[key] = candidate
+        return candidate
+
+
+def close_shared_managers() -> None:
+    """关闭进程级共享管理器；重复调用安全。"""
+    with _SHARED_MANAGERS_LOCK:
+        managers = list(_SHARED_MANAGERS.values())
+        _SHARED_MANAGERS.clear()
+    for manager in managers:
+        try:
+            manager.close()
+        except Exception as exc:  # noqa: BLE001 - 关闭时尽力而为
+            logger.warning("关闭共享索引管理器失败：error=%s", exc)
+
+
+atexit.register(close_shared_managers)
+
+
+def _triggers_enabled_by_default() -> bool:
+    raw = os.environ.get(_TRIGGERS_ENV, "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+class RetrievalTriggerController:
+    """把会话生命周期事件翻译为轻量的索引触发。
+
+    触发点：
+
+    - :meth:`start`：会话启动时快扫，最多阻塞 ``ensure_timeout`` 秒，超时后
+      任务继续在后台线程中执行；
+    - :meth:`on_file_write`：文件写类工具完成后，对单个相对路径做定向更新；
+    - :meth:`on_terminal`：终端命令完成后，以 ``terminal_debounce`` 秒去抖合并
+      连续命令，只触发一次快扫。
+
+    所有触发都会吞掉异常并记日志，任何索引失败都不得影响会话主流程。
+    """
+
+    ENSURE_TIMEOUT_SECONDS = 0.3
+    TERMINAL_DEBOUNCE_SECONDS = 2.0
+
+    def __init__(
+        self,
+        working_dir: str | Path,
+        *,
+        manager_factory: Callable[[], "IndexManager"] | None = None,
+        ensure_timeout: float = ENSURE_TIMEOUT_SECONDS,
+        terminal_debounce: float = TERMINAL_DEBOUNCE_SECONDS,
+        enabled: bool | None = None,
+    ) -> None:
+        self._working_dir = Path(working_dir)
+        self._manager_factory = manager_factory or (
+            lambda: open_shared_manager(self._working_dir)
+        )
+        self._ensure_timeout = max(0.0, ensure_timeout)
+        self._terminal_debounce = max(0.0, terminal_debounce)
+        self._enabled = _triggers_enabled_by_default() if enabled is None else enabled
+
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="retrieval-trigger")
+            if self._enabled
+            else None
+        )
+        self._manager: IndexManager | None = None
+        self._manager_resolved = False
+        self._debounce_timer: threading.Timer | None = None
+
+    # ------------------------------------------------------------------
+    # 触发入口
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        """会话启动快扫：最多等待 ``ensure_timeout``，未完成则留在后台。"""
+        future = self._submit(self._ensure_once)
+        if future is None:
+            return
+        try:
+            future.result(timeout=self._ensure_timeout)
+        except FuturesTimeoutError:
+            logger.debug("索引快扫超过 %.2fs，已转入后台", self._ensure_timeout)
+        except Exception as exc:  # noqa: BLE001 - 触发失败不得上抛
+            logger.warning("启动索引快扫失败（已忽略）：error=%s", exc)
+
+    def on_file_write(self, relpath: str) -> None:
+        """文件写类工具完成后，对本次变更路径做定向更新。"""
+        if not relpath:
+            return
+        self._submit(self._update_paths, [relpath])
+
+    def on_terminal(self) -> None:
+        """终端命令完成后触发去抖快扫，合并窗口内的连续命令。"""
+        with self._lock:
+            if not self._enabled or self._closed.is_set():
+                return
+            if self._debounce_timer is not None:
+                self._debounce_timer.cancel()
+            timer = threading.Timer(self._terminal_debounce, self._terminal_fire)
+            timer.daemon = True
+            self._debounce_timer = timer
+        timer.start()
+
+    def close(self) -> None:
+        """取消未触发的去抖并等待后台任务退出；重复调用安全。"""
+        with self._lock:
+            self._closed.set()
+            timer = self._debounce_timer
+            self._debounce_timer = None
+            executor = self._executor
+            self._executor = None
+        if timer is not None:
+            timer.cancel()
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    # ------------------------------------------------------------------
+    # 内部执行
+    # ------------------------------------------------------------------
+    def _submit(self, fn: Callable[..., None], *args: Any) -> Future[None] | None:
+        with self._lock:
+            if not self._enabled or self._closed.is_set():
+                return None
+            executor = self._executor
+        if executor is None:
+            return None
+        try:
+            return executor.submit(fn, *args)
+        except RuntimeError:
+            # close() 与提交并发时线程池可能已 shutdown；触发是尽力而为的。
+            return None
+
+    def _terminal_fire(self) -> None:
+        with self._lock:
+            self._debounce_timer = None
+        self._submit(self._ensure_once)
+
+    def _ensure_once(self) -> None:
+        manager = self._get_manager()
+        if manager is None or self._closed.is_set():
+            return
+        try:
+            manager.ensure()
+        except Exception as exc:  # noqa: BLE001 - 触发失败不得上抛
+            logger.warning("后台索引快扫失败（已忽略）：error=%s", exc)
+
+    def _update_paths(self, paths: list[str]) -> None:
+        manager = self._get_manager()
+        if manager is None or self._closed.is_set():
+            return
+        try:
+            manager.update(changed_paths=paths)
+        except Exception as exc:  # noqa: BLE001 - 触发失败不得上抛
+            logger.warning("定向索引更新失败（已忽略）：paths=%s error=%s", paths, exc)
+
+    def _get_manager(self) -> IndexManager | None:
+        with self._lock:
+            if self._manager_resolved:
+                return self._manager
+        try:
+            manager = self._manager_factory()
+        except Exception as exc:  # noqa: BLE001 - 目录不可索引时静默停用
+            logger.info(
+                "索引管理器不可用，检索触发已停用：dir=%s error=%s",
+                self._working_dir,
+                exc,
+            )
+            manager = None
+        with self._lock:
+            self._manager_resolved = True
+            self._manager = manager
+            return self._manager
+
+
 def _as_str(meta: dict[str, object] | None, key: str) -> str | None:
     if meta is None:
         return None
@@ -1126,7 +1410,10 @@ __all__ = [
     "IndexManager",
     "IndexState",
     "IndexStatus",
+    "RetrievalTriggerController",
     "SearchHit",
     "SearchResponse",
     "UpdateResult",
+    "close_shared_managers",
+    "open_shared_manager",
 ]
