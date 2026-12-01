@@ -13,6 +13,7 @@ import { LLMMetadataClient } from '../client/llm-client';
 import { MCPClient } from '../client/mcp-client';
 import { ProfilesClient } from '../client/profiles-client';
 import { MetaProfilesClient } from '../client/meta-profiles-client';
+import { RetrievalClient } from '../client/retrieval-client';
 import { ServerClient } from '../client/server-client';
 import { SettingsClient } from '../client/settings-client';
 import { SharedClient } from '../client/shared-client';
@@ -107,6 +108,7 @@ export class ConversationManager {
   public readonly mcp: MCPClient;
   public readonly git: GitClient;
   public readonly init: InitClient;
+  public readonly retrieval: RetrievalClient;
   public readonly acp: ACPConversationNamespace;
 
   constructor(options: ConversationManagerOptions) {
@@ -141,6 +143,7 @@ export class ConversationManager {
     this.mcp = new MCPClient(clientOptions);
     this.git = new GitClient(clientOptions);
     this.init = new InitClient(clientOptions);
+    this.retrieval = new RetrievalClient(clientOptions);
     this.acp = new ACPConversationNamespace(this);
   }
 
@@ -486,6 +489,7 @@ export class ConversationManager {
     this.shared.close();
     this.hooks.close();
     this.mcp.close();
+    this.retrieval.close();
     this.client.close();
   }
 }

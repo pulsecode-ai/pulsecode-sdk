@@ -12,6 +12,7 @@ import { MCPClient } from './mcp-client';
 import { MetaProfilesClient } from './meta-profiles-client';
 import { PluginsClient } from './plugins-client';
 import { ProfilesClient } from './profiles-client';
+import { RetrievalClient } from './retrieval-client';
 import { ServerClient } from './server-client';
 import { SettingsClient } from './settings-client';
 import { SharedClient } from './shared-client';
@@ -144,6 +145,7 @@ export class AgentServerClient extends OpenHandsClient {
   readonly llm: LLMMetadataClient;
   readonly workspaces: WorkspacesClient;
   readonly init: InitClient;
+  readonly retrieval: RetrievalClient;
 
   private readonly client: HttpClient;
 
@@ -181,6 +183,7 @@ export class AgentServerClient extends OpenHandsClient {
     this.llm = new LLMMetadataClient(clientOptions);
     this.workspaces = new WorkspacesClient(clientOptions);
     this.init = new InitClient(clientOptions);
+    this.retrieval = new RetrievalClient(clientOptions);
   }
 
   async request<TResponse = unknown>(options: OpenHandsRequestOptions): Promise<TResponse> {

@@ -19,6 +19,7 @@ export { InitClient } from './client/init-client';
 export { LLMMetadataClient } from './client/llm-client';
 export { MCPClient } from './client/mcp-client';
 export { ProfilesClient } from './client/profiles-client';
+export { RetrievalClient } from './client/retrieval-client';
 export { PROJECT_ATTENTION_ORDER, ProjectsClient, projectIdKey } from './client/projects-client';
 export { MetaProfilesClient } from './client/meta-profiles-client';
 export { SettingsClient } from './client/settings-client';
@@ -73,6 +74,24 @@ export type { InitClientOptions, InitializeServerOptions } from './client/init-c
 export type { LLMMetadataClientOptions } from './client/llm-client';
 export type { MCPClientOptions } from './client/mcp-client';
 export type { ProfilesClientOptions, GetProfileOptions } from './client/profiles-client';
+export type {
+  RetrievalCancelResponse,
+  RetrievalChannelStates,
+  RetrievalClientOptions,
+  RetrievalEnsureRequest,
+  RetrievalImpactEntry,
+  RetrievalImpactQuery,
+  RetrievalImpactResponse,
+  RetrievalIndexState,
+  RetrievalIndexStatus,
+  RetrievalRebuildRequest,
+  RetrievalRebuildResponse,
+  RetrievalSearchHit,
+  RetrievalSearchMode,
+  RetrievalSearchOptions,
+  RetrievalSearchRequest,
+  RetrievalSearchResponse,
+} from './client/retrieval-client';
 export type {
   AgentProfilesClientOptions,
   GetAgentProfileOptions,
