@@ -175,6 +175,11 @@ class IndexStatus:
     updated_at: str
     last_error: str | None
     head_changed: bool
+    # 仅当「没有任何可用清单的首次全量建索引」进行中时为真；用于把首次
+    # 初始化与后续增量/主动重建区分开。
+    first_build: bool = False
+    # 首次全量构建的开始时间；非构建期间为 ``None``。
+    building_since: str | None = None
 
 
 @dataclass(frozen=True)
@@ -321,6 +326,15 @@ class IndexManager:
         self._file_lock = FileLock(str(paths.lock), timeout=LOCK_TIMEOUT_SECONDS)
         self._cancel_event = threading.Event()
         self._rebuilding = False
+        # 构建期状态由独立短锁保护：``status()`` 在构建进行中直接读取它并
+        # 立即返回，避免等待 ``_process_lock``/``filelock``（一次全量构建可能
+        # 持续数分钟）。
+        self._build_lock = threading.Lock()
+        self._building = False
+        self._first_build = False
+        self._building_since: str | None = None
+        self._build_files_total = 0
+        self._build_files_indexed = 0
         self._closed = False
         self._last_error: str | None = None
         self._vector_pending = 0
@@ -420,27 +434,41 @@ class IndexManager:
     ) -> EnumerationResult | None:
         """执行 ensure 决定的动作，返回本次全量枚举（若有）。"""
         if action is RebuildAction.FULL or action is RebuildAction.VECTOR_ONLY:
-            self._reset_indexes()
-            _, enumeration = self._run_update(
-                self._bundle, None, base_dir=self._paths.root
-            )
-            return enumeration
+            # 没有清单时的全量重建才是真正的「首次建索引」；版本漂移全量
+            # 重建仍算修复既有索引，不向 T34 前端暴露首次初始化。
+            self._begin_build(first=manifest is None)
+            try:
+                self._reset_indexes()
+                _, enumeration = self._run_update(
+                    self._bundle, None, base_dir=self._paths.root
+                )
+                return enumeration
+            finally:
+                self._end_build()
         if self._backend_lost_data(manifest):
             # manifest 有效但索引后端数据被删除/截断：全量重建自愈。
             logger.warning(
                 "索引后端数据与 manifest 不一致，触发全量重建：root=%s",
                 self._project_root.root,
             )
-            self._reset_indexes()
-            _, enumeration = self._run_update(
-                self._bundle, None, base_dir=self._paths.root
-            )
-            return enumeration
+            self._begin_build(first=False)
+            try:
+                self._reset_indexes()
+                _, enumeration = self._run_update(
+                    self._bundle, None, base_dir=self._paths.root
+                )
+                return enumeration
+            finally:
+                self._end_build()
         if self._probe_changes():
-            _, enumeration = self._run_update(
-                self._bundle, None, base_dir=self._paths.root
-            )
-            return enumeration
+            self._begin_build(first=False)
+            try:
+                _, enumeration = self._run_update(
+                    self._bundle, None, base_dir=self._paths.root
+                )
+                return enumeration
+            finally:
+                self._end_build()
         return None
 
     def update(self, changed_paths: Sequence[str] | None = None) -> UpdateResult:
@@ -481,6 +509,7 @@ class IndexManager:
             candidates = enumeration.files
             changes = bundle.fh.diff(candidates, root=self._workdir)
             candidates_count: int | None = len(candidates)
+            self._set_build_total(candidates_count)
         else:
             explicit = list(
                 dict.fromkeys(
@@ -501,6 +530,7 @@ class IndexManager:
         indexed_at = _utc_now()
 
         for change in changes:
+            self._advance_build_progress()
             if self._rebuilding and self._cancel_event.is_set():
                 raise _Cancelled()
 
@@ -1013,10 +1043,79 @@ class IndexManager:
     # status / rebuild / cancel
     # ------------------------------------------------------------------
     def status(self) -> IndexStatus:
-        """返回当前索引的状态快照。"""
+        """返回当前索引的状态快照。
+
+        构建进行中时直接返回轻量快照，不等待构建线程释放进程锁/文件锁，
+        否则首次全量建索引期间 ``GET /retrieval/index/status`` 会一直挂起。
+        """
+        building = self._building_status()
+        if building is not None:
+            return building
         with self._guard():
             self._require_open()
             return self._build_status(None)
+
+    def _building_status(self) -> IndexStatus | None:
+        """构建中返回轻量状态快照；未构建或已关闭时返回 ``None``。"""
+        with self._build_lock:
+            if not self._building or self._closed:
+                return None
+            first_build = self._first_build
+            building_since = self._building_since or ""
+            files_total = self._build_files_total
+            files_indexed = self._build_files_indexed
+        return IndexStatus(
+            workspace=str(self._working_dir),
+            project_root=str(self._project_root.root),
+            mode=self._project_root.mode,
+            state=IndexState.BUILDING.value,
+            # 构建期间清单尚未落盘：进度以「已处理候选文件数」逼近。
+            files_total=files_total,
+            files_indexed=files_indexed,
+            files_pending=max(0, files_total - files_indexed),
+            files_skipped=0,
+            size_bytes=0,
+            schema_version=SCHEMA_VERSION,
+            algo_version=ALGO_VERSION,
+            embedding_model=self._embedding_model_name(),
+            channels=ChannelStates().model_dump(),
+            gitignore=self._gitignore,
+            updated_at=building_since,
+            last_error=None,
+            head_changed=False,
+            first_build=first_build,
+            building_since=building_since,
+        )
+
+    def _begin_build(self, *, first: bool) -> None:
+        """标记一次全量构建开始；``first`` 表示没有任何既有清单。"""
+        with self._build_lock:
+            self._building = True
+            self._first_build = first
+            self._building_since = _utc_now()
+            self._build_files_total = 0
+            self._build_files_indexed = 0
+
+    def _set_build_total(self, total: int) -> None:
+        """记录本次全量构建的候选文件总数。"""
+        with self._build_lock:
+            if self._building:
+                self._build_files_total = total
+
+    def _advance_build_progress(self) -> None:
+        """推进构建进度；非构建期（增量更新）不做任何事。"""
+        with self._build_lock:
+            if self._building:
+                self._build_files_indexed += 1
+
+    def _end_build(self) -> None:
+        """清除构建期标记。"""
+        with self._build_lock:
+            self._building = False
+            self._first_build = False
+            self._building_since = None
+            self._build_files_total = 0
+            self._build_files_indexed = 0
 
     def _build_status(self, enumeration: EnumerationResult | None) -> IndexStatus:
         """构造状态快照；``enumeration`` 非空时复用同一次全量枚举结果。"""
@@ -1083,48 +1182,54 @@ class IndexManager:
         """在临时目录全量重建后整体替换；失败保留旧索引。"""
         with self._guard():
             self._require_open()
-            tmp_root = self._paths.root / _REBUILD_PREFIX
-            tmp_bundle: _Bundle | None = None
-            self._rebuilding = True
-            self._cancel_event.clear()
+            self._begin_build(first=load_manifest(self._paths.manifest) is None)
             try:
-                if tmp_root.exists():
-                    shutil.rmtree(tmp_root)
-                tmp_root.mkdir(parents=True)
-                tmp_bundle = self._open_bundle(tmp_root)
-                result, _ = self._run_update(tmp_bundle, None, base_dir=tmp_root)
-                logger.info("临时索引构建完成：affected=%d", len(result.affected))
-            except _Cancelled:
-                logger.info("重建已取消：root=%s", self._project_root.root)
-                self._cleanup(tmp_bundle, tmp_root)
-                self._rebuilding = False
-                return self.status()
-            except Exception as exc:  # noqa: BLE001
-                self._last_error = str(exc)
-                logger.exception(
-                    "重建失败，保留旧索引：root=%s", self._project_root.root
-                )
-                self._cleanup(tmp_bundle, tmp_root)
-                self._rebuilding = False
-                return self.status()
+                return self._rebuild_locked()
+            finally:
+                self._end_build()
 
-            self._close_bundle(tmp_bundle)
-            tmp_bundle = None
-            self._close_bundle(self._bundle)
-            try:
-                self._swap_in(tmp_root)
-            except Exception as exc:  # noqa: BLE001
-                self._last_error = str(exc)
-                logger.exception("索引替换失败：root=%s", self._project_root.root)
-                self._rebuilding = False
-                self._bundle = self._open_bundle(self._paths.root)
-                return self.status()
-
-            self._chunk_ids_by_path.clear()
-            self._bundle = self._open_bundle(self._paths.root)
-            self._last_error = None
+    def _rebuild_locked(self) -> IndexStatus:
+        """在调用方持有 ``_guard()`` 时执行重建主体。"""
+        tmp_root = self._paths.root / _REBUILD_PREFIX
+        tmp_bundle: _Bundle | None = None
+        self._rebuilding = True
+        self._cancel_event.clear()
+        try:
+            if tmp_root.exists():
+                shutil.rmtree(tmp_root)
+            tmp_root.mkdir(parents=True)
+            tmp_bundle = self._open_bundle(tmp_root)
+            result, _ = self._run_update(tmp_bundle, None, base_dir=tmp_root)
+            logger.info("临时索引构建完成：affected=%d", len(result.affected))
+        except _Cancelled:
+            logger.info("重建已取消：root=%s", self._project_root.root)
+            self._cleanup(tmp_bundle, tmp_root)
             self._rebuilding = False
-            return self.status()
+            return self._build_status(None)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = str(exc)
+            logger.exception("重建失败，保留旧索引：root=%s", self._project_root.root)
+            self._cleanup(tmp_bundle, tmp_root)
+            self._rebuilding = False
+            return self._build_status(None)
+
+        self._close_bundle(tmp_bundle)
+        tmp_bundle = None
+        self._close_bundle(self._bundle)
+        try:
+            self._swap_in(tmp_root)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = str(exc)
+            logger.exception("索引替换失败：root=%s", self._project_root.root)
+            self._rebuilding = False
+            self._bundle = self._open_bundle(self._paths.root)
+            return self._build_status(None)
+
+        self._chunk_ids_by_path.clear()
+        self._bundle = self._open_bundle(self._paths.root)
+        self._last_error = None
+        self._rebuilding = False
+        return self._build_status(None)
 
     def cancel(self) -> bool:
         """请求中止正在进行的重建；无重建进行时返回 ``False``。"""

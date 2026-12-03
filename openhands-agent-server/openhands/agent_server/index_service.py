@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
@@ -82,6 +83,9 @@ class IndexService:
         self._opening: dict[str, Lock] = {}
         self._rebuild_jobs: dict[str, Future[None]] = {}
         self._ready_roots: set[str] = set()
+        # 正在进行后台 ensure 的工作区（按规范化路径去重），避免重复添加
+        # 同一工作区时提交重复的首次全量构建。
+        self._background_ensures: set[str] = set()
 
     def close(self) -> None:
         """关闭全部缓存的管理器与线程池；重复调用安全。"""
@@ -89,6 +93,7 @@ class IndexService:
             managers = list(self._managers.values())
             self._managers.clear()
             self._ready_roots.clear()
+            self._background_ensures.clear()
         for manager in managers:
             manager.close()
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -109,6 +114,37 @@ class IndexService:
         registered: Sequence[str] | None = None,
     ) -> IndexStatus:
         return await self._run(lambda: self._ensure(workspace, force, registered))
+
+    def ensure_background(
+        self, workspace: str, *, registered: Sequence[str] | None = None
+    ) -> None:
+        """在工作区注册后于后台触发一次 ``ensure``。
+
+        立即返回、不等待索引构建；同一工作区已有后台任务在跑时直接跳过。
+        ``ensure`` 本身按 manifest 幂等：已 ready 的索引会快速返回，不会重建。
+        失败只记录日志，不影响调用方（添加工作区的 HTTP 响应）。
+        """
+        path = os.path.expanduser(workspace)
+        if not os.path.isdir(path):
+            logger.warning("跳过首次索引：工作目录不存在：workspace=%s", workspace)
+            return
+        key = os.path.normcase(os.path.abspath(path))
+        with self._lock:
+            if key in self._background_ensures:
+                return
+            self._background_ensures.add(key)
+        try:
+            future = self._executor.submit(
+                self._run_background_ensure, key, workspace, registered
+            )
+        except RuntimeError:
+            with self._lock:
+                self._background_ensures.discard(key)
+            logger.warning("索引服务已关闭，无法触发首次索引：workspace=%s", workspace)
+            return
+        future.add_done_callback(
+            lambda done, key=key: self._forget_background_ensure(key, done)
+        )
 
     async def search(
         self,
@@ -354,6 +390,33 @@ class IndexService:
         with self._lock:
             if self._rebuild_jobs.get(root) is future:
                 del self._rebuild_jobs[root]
+
+    def _run_background_ensure(
+        self,
+        key: str,
+        workspace: str,
+        registered: Sequence[str] | None,
+    ) -> None:
+        """后台执行一次 ensure；异常只记录，绝不回抛给调用方。"""
+        try:
+            root, manager = self._manager_for(workspace, registered)
+            status = manager.ensure()
+            self._mark_ready(root, status)
+            logger.info(
+                "工作区首次索引完成：root=%s state=%s files_indexed=%d",
+                root,
+                status.state,
+                status.files_indexed,
+            )
+        except Exception:  # noqa: BLE001 - 后台任务失败不得影响 add 响应
+            logger.exception("工作区首次索引失败：workspace=%s", workspace)
+        finally:
+            with self._lock:
+                self._background_ensures.discard(key)
+
+    def _forget_background_ensure(self, key: str, _future: Future[None]) -> None:
+        with self._lock:
+            self._background_ensures.discard(key)
 
 
 _service: IndexService | None = None

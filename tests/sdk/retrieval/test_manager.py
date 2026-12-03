@@ -1,6 +1,7 @@
 """T08/T12/T16/T19 索引管理器的编排测试。"""
 
 import subprocess
+import threading
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -31,6 +32,33 @@ class _ZeroEmbedder:
     dimension = 1024
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return [[0.0] * self.dimension for _ in texts]
+
+
+class _GatedEmbedder:
+    """可暂停真实构建的嵌入器：``embed`` 阻塞到测试放行。"""
+
+    model_id = "gated"
+    dimension = 4
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.blocking = True
+
+    def reset(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.blocking = True
+
+    def unblock(self) -> None:
+        self.blocking = False
+        self.release.set()
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if self.blocking:
+            self.entered.set()
+            assert self.release.wait(10), "嵌入器未被放行"
         return [[0.0] * self.dimension for _ in texts]
 
 
@@ -326,3 +354,65 @@ def test_search_propagates_vector_query_error(
         monkeypatch.setattr(InMemoryVectorIndex, "query", _boom)
         with pytest.raises(RuntimeError, match="vector backend down"):
             manager.search("alphaneedle")
+
+
+def _run_ensure_in_thread(
+    manager: IndexManager, errors: list[BaseException]
+) -> threading.Thread:
+    def run() -> None:
+        try:
+            manager.ensure()
+        except BaseException as exc:  # noqa: BLE001 - 测试需要收集线程异常
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_status_reports_first_build_without_blocking(repo: Path) -> None:
+    """首次全量构建中 status 立即返回 building/first_build 与构建进度。"""
+    embedder = _GatedEmbedder()
+    errors: list[BaseException] = []
+    with IndexManager.open(repo, vector_backend="memory", embedder=embedder) as manager:
+        thread = _run_ensure_in_thread(manager, errors)
+        try:
+            assert embedder.entered.wait(10), "构建未在预期时间内开始"
+            status = manager.status()
+            assert status.state == "building"
+            assert status.first_build is True
+            assert status.building_since is not None
+            assert status.files_total == 3
+            assert 1 <= status.files_indexed <= 3
+        finally:
+            embedder.unblock()
+            thread.join(30)
+        assert not thread.is_alive()
+        assert errors == []
+
+        ready = manager.status()
+        assert ready.state == "ready"
+        assert ready.first_build is False
+        assert ready.building_since is None
+
+
+def test_rebuild_is_not_reported_as_first_build(repo: Path) -> None:
+    """主动全量重建也是 building，但不应被标记为首次初始化。"""
+    embedder = _GatedEmbedder()
+    with IndexManager.open(repo, vector_backend="memory", embedder=embedder) as manager:
+        embedder.unblock()
+        first = manager.ensure()
+        assert first.state == "ready"
+
+        embedder.reset()
+        thread = threading.Thread(target=manager.rebuild, daemon=True)
+        thread.start()
+        try:
+            assert embedder.entered.wait(10), "重建未在预期时间内开始"
+            status = manager.status()
+            assert status.state == "building"
+            assert status.first_build is False
+        finally:
+            embedder.unblock()
+            thread.join(30)
+        assert not thread.is_alive()

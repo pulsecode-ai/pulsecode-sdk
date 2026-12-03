@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.agent_server.dependencies import get_workspaces_store
+from openhands.agent_server.index_service import IndexService, get_index_service
 from openhands.agent_server.persistence import (
     FileWorkspacesStore,
     PersistedWorkspaces,
@@ -95,8 +96,14 @@ async def list_workspaces(
 async def add_workspaces(
     payload: AddWorkspacesRequest,
     store: FileWorkspacesStore = Depends(get_workspaces_store),
+    index_service: IndexService = Depends(get_index_service),
 ) -> WorkspacesListResponse:
-    """Append workspaces to the saved list. Idempotent — dedupes by ``path``."""
+    """Append workspaces to the saved list. Idempotent — dedupes by ``path``.
+
+    After a successful save, each requested workspace starts a background
+    first-time index build. The response returns immediately; manifest-based
+    idempotency means already-indexed workspaces are a fast no-op.
+    """
 
     def apply(current: PersistedWorkspaces) -> PersistedWorkspaces:
         # Dedupe against the existing list AND within the incoming payload,
@@ -123,6 +130,12 @@ async def add_workspaces(
     except (OSError, PermissionError):
         logger.error("Workspaces add failed - file I/O error")
         raise OperationFailed("Failed to save workspaces")
+
+    registered = [
+        item.path for item in (*updated.workspaces, *updated.workspace_parents)
+    ]
+    for workspace in payload.workspaces:
+        index_service.ensure_background(workspace.path, registered=registered)
 
     return _to_response(updated)
 

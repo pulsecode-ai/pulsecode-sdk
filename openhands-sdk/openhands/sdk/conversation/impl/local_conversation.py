@@ -9,7 +9,7 @@ from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path, PurePath
-from typing import Any, Final, TypeGuard, cast
+from typing import Any, Final, Protocol, TypeGuard, cast
 
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
@@ -159,6 +159,25 @@ logger = get_logger(__name__)
 _FILE_WRITE_COMMANDS: Final[frozenset[str]] = frozenset(
     {"create", "str_replace", "insert", "undo_edit"}
 )
+
+
+class _CommandCarrier(Protocol):
+    """带 ``command`` 字段的工具 action/observation（如 file_editor）。"""
+
+    @property
+    def command(self) -> str: ...
+
+
+def _command_of(value: Action | Observation) -> str | None:
+    """读取工具 schema 上的 ``command`` 字段；没有该字段时返回 ``None``。
+
+    走 ``model_fields`` 做静态可判定的字段探测，再用 ``cast`` 访问，
+    避免 ``getattr`` 类的动态属性访问。
+    """
+    if "command" not in type(value).model_fields:
+        return None
+    return cast(_CommandCarrier, value).command
+
 
 ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
@@ -764,11 +783,13 @@ class LocalConversation(BaseConversation):
             self._retrieval_triggers.on_file_write(relpath)
 
     def _is_file_write_observation(self, event: ObservationEvent) -> bool:
-        command: object = getattr(event.observation, "command", None)
+        command = _command_of(event.observation)
         action_event = self._action_event_for(event.action_id)
         if action_event is not None and action_event.action is not None:
-            command = getattr(action_event.action, "command", command)
-        return isinstance(command, str) and command in _FILE_WRITE_COMMANDS
+            action_command = _command_of(action_event.action)
+            if action_command is not None:
+                command = action_command
+        return command is not None and command in _FILE_WRITE_COMMANDS
 
     def _action_event_for(self, action_id: EventID) -> ActionEvent | None:
         """Return the ``ActionEvent`` an observation correlates to, if any."""
