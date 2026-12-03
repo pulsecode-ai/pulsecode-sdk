@@ -82,6 +82,7 @@ from openhands.sdk.retrieval.paths import (
 from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
     Embedder,
+    EmbeddingError,
     NullEmbedder,
     VectorHit,
     VectorIndex,
@@ -604,7 +605,10 @@ class IndexManager:
         texts = [chunk.body for chunk in chunks]
         try:
             embeddings = self._embedder.embed(texts)
-        except Exception as exc:  # noqa: BLE001 - 嵌入失败降级不影响词法索引
+        except EmbeddingError:
+            # 真实嵌入失败（超时/网络/400 重试耗尽）不降级，向上冒泡。
+            raise
+        except Exception as exc:  # noqa: BLE001 - 非嵌入协议异常仍降级
             logger.warning("嵌入失败，跳过向量写入：relpath=%s error=%s", relpath, exc)
             self._vector_pending += len(chunks)
             return
@@ -831,21 +835,18 @@ class IndexManager:
     def _vector_search(
         self, query: str, top_k: int
     ) -> tuple[list[VectorHit], str | None]:
-        """执行向量检索；不可用时返回空结果与降级原因。"""
+        """执行向量检索；仅 ``NullEmbedder`` 降级为空结果，其余失败向上冒泡。
+
+        ``NullEmbedder`` 代表未启用向量路的场景，返回 ``vector: unavailable``
+        降级原因而不抛异常。真实嵌入器（``LLMEmbedder``）的查询向量化或底层
+        向量查询失败都不再降级，异常直接冒泡由上层处理（对应 HTTP 500）。
+        """
         if isinstance(self._embedder, NullEmbedder):
             return [], "vector: embedder unavailable (NullEmbedder)"
-        try:
-            embeddings = self._embedder.embed([query])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("查询向量化失败：error=%s", exc)
-            return [], "vector: query embedding failed"
+        embeddings = self._embedder.embed([query])
         if not embeddings or not embeddings[0]:
             return [], "vector: empty query embedding"
-        try:
-            hits = self._bundle.vector.query(embeddings[0], top_k=top_k * 2)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("向量查询失败：error=%s", exc)
-            return [], "vector: query failed"
+        hits = self._bundle.vector.query(embeddings[0], top_k=top_k * 2)
         return hits, None
 
     def _graph_ranking(self, lexical_hits: dict[str, LexicalHit]) -> list[str]:

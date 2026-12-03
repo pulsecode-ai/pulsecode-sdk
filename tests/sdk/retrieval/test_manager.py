@@ -1,13 +1,37 @@
 """T08/T12/T16/T19 索引管理器的编排测试。"""
 
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
 import openhands.sdk.retrieval.manager as manager_module
 from openhands.sdk.retrieval.manager import IndexManager
+from openhands.sdk.retrieval.vector import (
+    EmbeddingError,
+    InMemoryVectorIndex,
+)
+
+
+class _FailingEmbedder:
+    """始终抛 ``EmbeddingError`` 的嵌入器，用于验证失败向上冒泡而不降级。"""
+
+    model_id = "failing"
+    dimension = 4
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        raise EmbeddingError("embedding backend down")
+
+
+class _ZeroEmbedder:
+    """返回固定维度零向量的嵌入器，用于驱动向量索引查询路径。"""
+
+    model_id = "zero"
+    dimension = 1024
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return [[0.0] * self.dimension for _ in texts]
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -265,3 +289,40 @@ def test_search_synchronously_refreshes_stale_content(
     refreshed = manager.search("stale-auto-needle").results
     assert [hit.path for hit in refreshed] == ["alpha.py"]
     assert "stale-auto-needle" in refreshed[0].snippet
+
+
+def test_update_propagates_embedding_error(repo: Path) -> None:
+    """增量写向量遇真实嵌入失败不再降级，直接冒泡 EmbeddingError。"""
+    with IndexManager.open(
+        repo, vector_backend="memory", embedder=_FailingEmbedder()
+    ) as manager:
+        with pytest.raises(EmbeddingError):
+            manager.update()
+
+
+def test_search_propagates_query_embedding_error(repo: Path) -> None:
+    """search 的查询向量化失败不再返回 degraded，直接冒泡 EmbeddingError。"""
+    with IndexManager.open(
+        repo, vector_backend="memory", embedder=_FailingEmbedder()
+    ) as manager:
+        with pytest.raises(EmbeddingError):
+            manager.search("alphaneedle")
+
+
+def test_search_propagates_vector_query_error(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """底层向量查询失败不再降级为空结果，异常直接冒泡。"""
+    with IndexManager.open(
+        repo, vector_backend="memory", embedder=_ZeroEmbedder()
+    ) as manager:
+        manager.update()
+
+        def _boom(
+            self: InMemoryVectorIndex, embedding: object, *, top_k: int = 20
+        ) -> list[object]:
+            raise RuntimeError("vector backend down")
+
+        monkeypatch.setattr(InMemoryVectorIndex, "query", _boom)
+        with pytest.raises(RuntimeError, match="vector backend down"):
+            manager.search("alphaneedle")

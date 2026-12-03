@@ -7,7 +7,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+import openhands.sdk.retrieval.vector as vector_module
 from openhands.sdk.retrieval.vector import (
+    DEFAULT_EMBED_RETRIES,
+    DEFAULT_EMBED_TIMEOUT,
     ChromaUnavailable,
     EmbeddingError,
     InMemoryVectorIndex,
@@ -223,3 +226,50 @@ def test_llm_embedder_missing_api_key_raises(monkeypatch: pytest.MonkeyPatch) ->
     message = str(exc_info.value)
     assert "Bearer" not in message
     assert "sk-" not in message
+
+
+def test_llm_embedder_default_timeout_and_retries() -> None:
+    """默认单次请求超时 10s、最大重试 5 次（首试 + 5 次重试 = 6 次）。"""
+    assert DEFAULT_EMBED_TIMEOUT == 10.0
+    assert DEFAULT_EMBED_RETRIES == 5
+
+
+def test_llm_embedder_exhausts_retries_then_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """持续 5xx 时按默认次数重试，耗尽后抛 EmbeddingError。"""
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(500, json={"error": "boom"})
+
+    monkeypatch.setattr(vector_module.time, "sleep", lambda _seconds: None)
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(EmbeddingError):
+        embedder.embed(["a"])
+
+    assert attempts["count"] == 6
+
+
+def test_llm_embedder_backoff_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """指数退避起点 1s 逐次翻倍、上限 8s（共 5 次重试）。"""
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    monkeypatch.setattr(vector_module.time, "sleep", delays.append)
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(EmbeddingError):
+        embedder.embed(["a"])
+
+    assert delays == [1.0, 2.0, 4.0, 8.0, 8.0]
