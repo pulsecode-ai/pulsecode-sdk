@@ -41,6 +41,7 @@ import time
 from pathlib import Path
 
 from openhands.sdk.retrieval.manager import IndexManager
+from openhands.sdk.retrieval.vector import LLMEmbedder
 
 
 DEFAULT_FILES = 5000
@@ -308,7 +309,13 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
             print(f"复用已有仓库：{root}")
 
         manager_open_started = time.perf_counter()
-        manager = IndexManager.open(root, vector_backend="auto")
+        if args.live:
+            manager = IndexManager.open(
+                root, embedder=LLMEmbedder(), vector_backend="chroma"
+            )
+            print("三路真实模式：LLMEmbedder(bge-m3) + chroma（不降级）")
+        else:
+            manager = IndexManager.open(root, vector_backend="auto")
         open_ms = (time.perf_counter() - manager_open_started) * 1000.0
         try:
             build_started = time.perf_counter()
@@ -414,6 +421,11 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="用真实 LLMEmbedder(bge-m3)+chroma 跑三路（不降级）",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 

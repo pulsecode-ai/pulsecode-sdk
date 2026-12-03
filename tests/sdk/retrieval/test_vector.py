@@ -125,7 +125,7 @@ def test_llm_embedder_embeds_two_texts() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer test-key"
-        assert json.loads(request.content) == {"model": "bge-m3", "input": ["a", "b"]}
+        assert json.loads(request.content) == {"model": "BAAI/bge-m3", "input": ["a", "b"]}
         return httpx.Response(
             200,
             json={
@@ -147,7 +147,7 @@ def test_llm_embedder_embeds_two_texts() -> None:
     assert all(len(vector) == 1024 for vector in vectors)
     assert vectors[0][0] == pytest.approx(0.1)
     assert vectors[1][0] == pytest.approx(0.2)
-    assert embedder.model_id == "bge-m3"
+    assert embedder.model_id == "BAAI/bge-m3"
     assert embedder.dimension == 1024
 
 
