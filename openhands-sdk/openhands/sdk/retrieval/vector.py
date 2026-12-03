@@ -36,8 +36,8 @@ DEFAULT_EMBEDDING_BASE_URL = "https://api.siliconflow.cn/v1"
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_EMBED_BATCH = 32
-DEFAULT_EMBED_TIMEOUT = 30.0
-DEFAULT_EMBED_RETRIES = 3
+DEFAULT_EMBED_TIMEOUT = 10.0
+DEFAULT_EMBED_RETRIES = 5
 
 EMBEDDING_API_KEY_ENV = "SILICONFLOW_API_KEY"
 
@@ -604,4 +604,5 @@ class LLMEmbedder:
 
     @staticmethod
     def _sleep_backoff(attempt: int) -> None:
-        time.sleep(0.5 * 2**attempt)
+        # 指数退避：起点 1s 逐次翻倍，上限 8s，避免重试阻塞过久。
+        time.sleep(min(1.0 * 2**attempt, 8.0))
