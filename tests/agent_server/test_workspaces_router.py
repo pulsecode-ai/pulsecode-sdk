@@ -16,6 +16,19 @@ from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.index_service import get_index_service
+
+
+class _RecordingIndexService:
+    """记录后台建索引触发，不真正打开索引。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def ensure_background(
+        self, workspace: str, *, registered: list[str] | None = None
+    ) -> None:
+        self.calls.append((workspace, tuple(registered or ())))
 
 
 @pytest.fixture
@@ -25,6 +38,18 @@ def client(monkeypatch):
         config = Config(static_files_path=None, session_api_keys=[], secret_key=None)
         app = create_app(config)
         yield TestClient(app)
+
+
+@pytest.fixture
+def client_with_index(monkeypatch):
+    """``/api/workspaces`` 客户端，索引服务替换为仅记录触发的假实现。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        monkeypatch.setenv("OH_PERSISTENCE_DIR", str(Path(tmpdir) / "persist"))
+        config = Config(static_files_path=None, session_api_keys=[], secret_key=None)
+        app = create_app(config)
+        service = _RecordingIndexService()
+        app.dependency_overrides[get_index_service] = lambda: service
+        yield TestClient(app), service
 
 
 @pytest.fixture
@@ -413,3 +438,36 @@ def test_noop_writes_do_not_save_and_keep_their_answer(client, monkeypatch):
     assert real_add.status_code == 500
     assert "Failed to save workspaces" in real_add.json()["exception"]
     assert (ws_file.stat().st_ino, ws_file.stat().st_mtime_ns) == stamp
+
+
+def test_add_workspaces_triggers_background_index(client_with_index):
+    """登记成功后对每个请求的工作区触发一次后台首次建索引。"""
+    client, service = client_with_index
+
+    response = client.post(
+        "/api/workspaces",
+        json={
+            "workspaces": [
+                {"id": "/a", "name": "a", "path": "/a"},
+                {"id": "/b", "name": "b", "path": "/b"},
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert [call[0] for call in service.calls] == ["/a", "/b"]
+    # registered 是全量已登记目录，供非 Git 工作区的白名单校验使用。
+    assert service.calls[0][1] == ("/a", "/b")
+
+
+def test_add_workspace_parents_does_not_trigger_index(client_with_index):
+    """父目录只是选择器范围，不对其自身建索引。"""
+    client, service = client_with_index
+
+    response = client.post(
+        "/api/workspaces/parents",
+        json={"parents": [{"id": "/p", "name": "p", "path": "/p"}]},
+    )
+
+    assert response.status_code == 200
+    assert service.calls == []

@@ -201,7 +201,11 @@ def test_index_status_returns_full_snapshot(
         "updated_at",
         "last_error",
         "head_changed",
+        "first_build",
+        "building_since",
     }
+    assert body["first_build"] is False
+    assert body["building_since"] is None
     assert service.calls == [("status", resolved)]
 
 
