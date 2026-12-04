@@ -8,7 +8,8 @@
 - :meth:`IndexManager.update` 按两阶段变更检测做增量索引（T08/T12/T16/T19）；
 - :meth:`IndexManager.search` 融合词法/向量/图三路召回（RRF）；
 - :meth:`IndexManager.status` 汇报覆盖度与通道状态；
-- :meth:`IndexManager.rebuild` 在临时目录构建后整体替换，失败保留旧索引；
+- :meth:`IndexManager.rebuild` 在新的 ``v-<ts>`` 版本目录完整构建后，仅原子
+  切换 ``current`` 指针，失败保留旧索引；
 - :meth:`IndexManager.cancel` 请求中止正在进行的重建。
 
 所有写操作在进程内 ``threading.RLock`` 与项目级 ``filelock``（``.index.lock``，
@@ -75,9 +76,13 @@ from openhands.sdk.retrieval.paths import (
     IndexPaths,
     ProjectRoot,
     ProjectRootError,
+    active_index_dir,
     ensure_gitignored,
     ensure_index_dir,
+    list_version_dirs,
+    new_version_dir,
     resolve_project_root,
+    write_current_pointer,
 )
 from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
@@ -104,8 +109,8 @@ class _ThreadState(threading.local):
 
 
 SNIPPET_SCAN_CHARS = 2000
-_REBUILD_PREFIX = "tmp-rebuild"
-_OLD_PREFIX = "old-"
+# 切换成功后保留的旧版本目录数（当前版本之外），便于回滚与惰性清理。
+_KEEP_PREVIOUS_VERSIONS = 1
 _GRAPH_FILENAME = "graph.json"
 _FILELIST_FILENAME = "filelist.db"
 _LEXICAL_FILENAME = "lexical.sqlite"
@@ -342,7 +347,10 @@ class IndexManager:
         self._stale_lock = threading.Lock()
         self._stale_timer: threading.Timer | None = None
         self._stale_pending: set[str] = set()
-        self._bundle = self._open_bundle(self._paths.root)
+        # 活动版本目录：存在 ``current`` 指针时是 ``index/v-<ts>/``，否则是
+        # 旧版扁平 ``index/`` 本身（向后兼容）。
+        self._active_dir = active_index_dir(paths)
+        self._bundle = self._open_bundle(self._active_dir)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -413,7 +421,7 @@ class IndexManager:
         """确保索引可用：首次/版本漂移全量重建，否则轻量快扫后返回状态。"""
         with self._guard():
             self._require_open()
-            manifest = load_manifest(self._paths.manifest)
+            manifest = load_manifest(self._manifest_path)
             action = needs_rebuild(
                 manifest,
                 project_root=self._project_root.root,
@@ -440,7 +448,7 @@ class IndexManager:
             try:
                 self._reset_indexes()
                 _, enumeration = self._run_update(
-                    self._bundle, None, base_dir=self._paths.root
+                    self._bundle, None, base_dir=self._active_dir
                 )
                 return enumeration
             finally:
@@ -455,7 +463,7 @@ class IndexManager:
             try:
                 self._reset_indexes()
                 _, enumeration = self._run_update(
-                    self._bundle, None, base_dir=self._paths.root
+                    self._bundle, None, base_dir=self._active_dir
                 )
                 return enumeration
             finally:
@@ -464,7 +472,7 @@ class IndexManager:
             self._begin_build(first=False)
             try:
                 _, enumeration = self._run_update(
-                    self._bundle, None, base_dir=self._paths.root
+                    self._bundle, None, base_dir=self._active_dir
                 )
                 return enumeration
             finally:
@@ -481,7 +489,7 @@ class IndexManager:
             self._require_open()
             try:
                 result, _ = self._run_update(
-                    self._bundle, changed_paths, base_dir=self._paths.root
+                    self._bundle, changed_paths, base_dir=self._active_dir
                 )
                 self._last_error = None
                 return result
@@ -1119,7 +1127,7 @@ class IndexManager:
 
     def _build_status(self, enumeration: EnumerationResult | None) -> IndexStatus:
         """构造状态快照；``enumeration`` 非空时复用同一次全量枚举结果。"""
-        manifest = load_manifest(self._paths.manifest)
+        manifest = load_manifest(self._manifest_path)
         if enumeration is None:
             enumeration = enumerate_files(self._project_root)
         records = self._bundle.fh.load()
@@ -1155,7 +1163,7 @@ class IndexManager:
             files_indexed=self._bundle.fh.count(),
             files_pending=max(0, files_pending),
             files_skipped=files_skipped,
-            size_bytes=_dir_size(self._paths.root),
+            size_bytes=_dir_size(self._active_dir),
             schema_version=(
                 manifest.schema_version if manifest is not None else SCHEMA_VERSION
             ),
@@ -1179,56 +1187,93 @@ class IndexManager:
         )
 
     def rebuild(self) -> IndexStatus:
-        """在临时目录全量重建后整体替换；失败保留旧索引。"""
+        """在全新版本目录重建后仅原子切换 ``current`` 指针；失败保留旧索引。
+
+        Returns:
+            状态快照。构建/切换失败时不抛异常，旧索引保持可用并继续
+            ``ready``（首次无索引时除外，此时为 ``absent``）。
+        """
         with self._guard():
             self._require_open()
-            self._begin_build(first=load_manifest(self._paths.manifest) is None)
+            self._begin_build(first=load_manifest(self._manifest_path) is None)
             try:
                 return self._rebuild_locked()
             finally:
                 self._end_build()
 
     def _rebuild_locked(self) -> IndexStatus:
-        """在调用方持有 ``_guard()`` 时执行重建主体。"""
-        tmp_root = self._paths.root / _REBUILD_PREFIX
-        tmp_bundle: _Bundle | None = None
+        """在调用方持有 ``_guard()`` 时执行重建主体。
+
+        重建不再移动正式目录中的任何文件：新内容写入独立的 ``v-<ts>/``，
+        成功后才原子替换 ``current`` 指针。因此其它实例常开的 ``filelist.db``
+        不会导致 ``os.replace`` 失败，失败时活动版本也始终完整。
+        """
         self._rebuilding = True
         self._cancel_event.clear()
+        # 重建失败不代表既有索引坏了；恢复原错误态，避免把 ready 误报为 error。
+        previous_error = self._last_error
+        new_dir = new_version_dir(self._paths)
+        new_bundle: _Bundle | None = None
         try:
-            if tmp_root.exists():
-                shutil.rmtree(tmp_root)
-            tmp_root.mkdir(parents=True)
-            tmp_bundle = self._open_bundle(tmp_root)
-            result, _ = self._run_update(tmp_bundle, None, base_dir=tmp_root)
-            logger.info("临时索引构建完成：affected=%d", len(result.affected))
+            if new_dir.exists():
+                shutil.rmtree(new_dir)
+            new_dir.mkdir(parents=True)
+            new_bundle = self._open_bundle(new_dir)
+            result, _ = self._run_update(new_bundle, None, base_dir=new_dir)
+            logger.info(
+                "版本索引构建完成：version=%s affected=%d",
+                new_dir.name,
+                len(result.affected),
+            )
+            self._close_bundle(new_bundle)
+            new_bundle = None
         except _Cancelled:
             logger.info("重建已取消：root=%s", self._project_root.root)
-            self._cleanup(tmp_bundle, tmp_root)
+            self._cleanup(new_bundle, new_dir)
+            self._last_error = previous_error
             self._rebuilding = False
             return self._build_status(None)
-        except Exception as exc:  # noqa: BLE001
-            self._last_error = str(exc)
+        except Exception:  # noqa: BLE001 - rebuild 以状态对象汇报失败
             logger.exception("重建失败，保留旧索引：root=%s", self._project_root.root)
-            self._cleanup(tmp_bundle, tmp_root)
+            self._cleanup(new_bundle, new_dir)
+            self._last_error = previous_error
             self._rebuilding = False
             return self._build_status(None)
 
-        self._close_bundle(tmp_bundle)
-        tmp_bundle = None
-        self._close_bundle(self._bundle)
+        # 先独立打开一次新版本做完整性校验，再切换指针；校验失败仍可回滚。
         try:
-            self._swap_in(tmp_root)
-        except Exception as exc:  # noqa: BLE001
-            self._last_error = str(exc)
-            logger.exception("索引替换失败：root=%s", self._project_root.root)
+            new_bundle = self._open_bundle(new_dir)
+        except Exception:  # noqa: BLE001
+            logger.exception("重建产物无法打开，保留旧索引：version=%s", new_dir.name)
+            shutil.rmtree(new_dir, ignore_errors=True)
+            self._last_error = previous_error
             self._rebuilding = False
-            self._bundle = self._open_bundle(self._paths.root)
             return self._build_status(None)
 
+        try:
+            write_current_pointer(self._paths, new_dir.name)
+        except Exception:  # noqa: BLE001 - 指针未切换即回滚
+            logger.exception("索引指针切换失败，保留旧索引：version=%s", new_dir.name)
+            self._cleanup(new_bundle, new_dir)
+            self._last_error = previous_error
+            self._rebuilding = False
+            return self._build_status(None)
+
+        old_bundle = self._bundle
+        old_dir = self._active_dir
+        self._bundle = new_bundle
+        self._active_dir = new_dir
+        new_bundle = None
         self._chunk_ids_by_path.clear()
-        self._bundle = self._open_bundle(self._paths.root)
+        self._close_bundle(old_bundle)
         self._last_error = None
         self._rebuilding = False
+        self._prune_old_versions(keep=new_dir.name)
+        logger.info(
+            "索引已切换到新版本：version=%s previous=%s",
+            new_dir.name,
+            old_dir.name,
+        )
         return self._build_status(None)
 
     def cancel(self) -> bool:
@@ -1238,32 +1283,33 @@ class IndexManager:
         self._cancel_event.set()
         return True
 
-    def _swap_in(self, tmp_root: Path) -> None:
-        """把临时目录中的索引条目替换到正式目录。"""
-        old_root = self._paths.root / f"{_OLD_PREFIX}{int(time.time() * 1000)}"
-        old_root.mkdir(parents=True)
-        names = (
-            _MANIFEST_FILENAME,
-            _FILELIST_FILENAME,
-            _LEXICAL_FILENAME,
-            _GRAPH_FILENAME,
-            _VECTORS_DIRNAME,
-        )
-        for name in names:
-            current = self._paths.root / name
-            if current.exists():
-                os.replace(current, old_root / name)
-        for name in names:
-            source = tmp_root / name
-            if source.exists():
-                os.replace(source, self._paths.root / name)
-        shutil.rmtree(old_root, ignore_errors=True)
-        shutil.rmtree(tmp_root, ignore_errors=True)
+    def _prune_old_versions(self, *, keep: str) -> None:
+        """清理过旧的版本目录，保留当前版本与最近一个旧版本。
 
-    def _cleanup(self, bundle: _Bundle | None, tmp_root: Path) -> None:
+        旧版本可能仍被其它进程的 SQLite 连接占用，Windows 上删除会失败；
+        这里保守地忽略失败，留待下次切换再清。
+        """
+        versions = list_version_dirs(self._paths)
+        keep_names = {keep}
+        previous = [entry.name for entry in reversed(versions) if entry.name != keep]
+        keep_names.update(previous[:_KEEP_PREVIOUS_VERSIONS])
+        for entry in versions:
+            if entry.name in keep_names:
+                continue
+            try:
+                shutil.rmtree(entry)
+                logger.info("已清理旧索引版本：version=%s", entry.name)
+            except OSError as exc:
+                logger.warning(
+                    "旧索引版本清理失败（可能仍被占用）：version=%s error=%s",
+                    entry.name,
+                    exc,
+                )
+
+    def _cleanup(self, bundle: _Bundle | None, version_dir: Path) -> None:
         if bundle is not None:
             self._close_bundle(bundle)
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        shutil.rmtree(version_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -1271,6 +1317,11 @@ class IndexManager:
     @property
     def _workdir(self) -> Path:
         return self._project_root.workdir or self._project_root.root
+
+    @property
+    def _manifest_path(self) -> Path:
+        """当前活动版本目录下的清单路径。"""
+        return self._active_dir / _MANIFEST_FILENAME
 
     def _read_text(self, relpath: str) -> str:
         path = self._abs_path(relpath)
@@ -1376,7 +1427,7 @@ class IndexManager:
                 logger.warning("关闭索引组件失败：error=%s", exc)
 
     def _reset_indexes(self) -> None:
-        """清空索引文件并重新打开一组空通道。"""
+        """清空活动版本目录的索引文件并重新打开一组空通道。"""
         self._close_bundle(self._bundle)
         for name in (
             _FILELIST_FILENAME,
@@ -1384,11 +1435,12 @@ class IndexManager:
             _GRAPH_FILENAME,
             _MANIFEST_FILENAME,
         ):
-            (self._paths.root / name).unlink(missing_ok=True)
-        shutil.rmtree(self._paths.vectors, ignore_errors=True)
-        self._paths.vectors.mkdir(parents=True, exist_ok=True)
+            (self._active_dir / name).unlink(missing_ok=True)
+        vectors = self._active_dir / _VECTORS_DIRNAME
+        shutil.rmtree(vectors, ignore_errors=True)
+        vectors.mkdir(parents=True, exist_ok=True)
         self._chunk_ids_by_path.clear()
-        self._bundle = self._open_bundle(self._paths.root)
+        self._bundle = self._open_bundle(self._active_dir)
 
     def _require_open(self) -> None:
         if self._closed:
@@ -1421,19 +1473,30 @@ _SHARED_MANAGERS: dict[str, "IndexManager"] = {}
 _SHARED_MANAGERS_LOCK = threading.Lock()
 
 
-def open_shared_manager(working_dir: str | Path) -> "IndexManager":
+def open_shared_manager(
+    working_dir: str | Path,
+    *,
+    registered_workspaces: Sequence[str | Path] | None = None,
+) -> "IndexManager":
     """按项目根复用 :class:`IndexManager`。
 
     会话触发的索引与 REST 检索应共享同一份打开状态，避免同一份索引被多个
     线程/进程重复打开。管理器生命周期为进程级，进程退出时统一关闭。
+
+    Args:
+        working_dir: 会话工作目录。
+        registered_workspaces: 非 Git 目录的项目白名单，透传给
+            :meth:`IndexManager.open` 与项目根解析。
     """
     resolved = Path(working_dir).resolve()
-    key = str(resolve_project_root(resolved).root)
+    key = str(
+        resolve_project_root(resolved, registered_workspaces=registered_workspaces).root
+    )
     with _SHARED_MANAGERS_LOCK:
         manager = _SHARED_MANAGERS.get(key)
         if manager is not None:
             return manager
-    candidate = IndexManager.open(resolved)
+    candidate = IndexManager.open(resolved, registered_workspaces=registered_workspaces)
     with _SHARED_MANAGERS_LOCK:
         existing = _SHARED_MANAGERS.get(key)
         if existing is not None:

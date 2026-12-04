@@ -8,6 +8,7 @@
 import locale
 import logging
 import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,10 @@ GitignoreStatus = Literal["ok", "skipped", "degraded"]
 
 INDEX_DIR_NAME = ".pulsecode"
 INDEX_SUBDIR = "index"
+# 版本目录名前缀与活动版本指针文件名。索引正文写入 ``index/v-<毫秒>/``，
+# ``index/current`` 仅记录活动版本目录名，切换时只需原子替换这个小文件。
+VERSION_PREFIX = "v-"
+CURRENT_POINTER_NAME = "current"
 # 追加到 .gitignore 的固定内容（前置换行用于与既有内容隔开）。
 GITIGNORE_ENTRY = "\n# pulsecode retrieval index\n/.pulsecode/\n"
 GITIGNORE_RULE = "/.pulsecode/"
@@ -61,7 +66,13 @@ class ProjectRoot:
 
 @dataclass(frozen=True)
 class IndexPaths:
-    """``<项目根>/.pulsecode/index`` 下的固定目录布局。"""
+    """``<项目根>/.pulsecode/index`` 下的目录布局。
+
+    ``manifest`` / ``filelist`` 等字段描述的是「扁平索引」布局（旧版直接落在
+    ``index/`` 下）；``current`` 是活动版本指针。实际活动目录请用
+    :func:`active_index_dir` 解析：存在 ``current`` 时为 ``index/v-<ts>/``，
+    否则回退到扁平 ``index/`` 本身。
+    """
 
     root: Path
     manifest: Path
@@ -71,6 +82,7 @@ class IndexPaths:
     graph: Path
     lock: Path
     tmp: Path
+    current: Path
 
 
 class ProjectRootError(Exception):
@@ -79,6 +91,105 @@ class ProjectRootError(Exception):
     def __init__(self, code: ProjectRootErrorCode, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def _is_safe_version_name(name: str) -> bool:
+    """版本目录名必须是不含路径分隔符的普通目录名（防目录穿越）。"""
+    if not name or name in {".", ".."} or name.startswith("."):
+        return False
+    if any(separator in name for separator in ("/", "\\", ":")):
+        return False
+    return all(char.isalnum() or char in "._-" for char in name)
+
+
+def read_current_version(paths: IndexPaths) -> str | None:
+    """读取 ``current`` 指针指向的版本目录名。
+
+    指针缺失、内容非法或目标目录不存在时返回 ``None``，调用方按旧版扁平
+    布局（``index/`` 本身）处理，从而兼容尚未迁移的索引。
+    """
+    try:
+        raw = paths.current.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning(
+            "读取索引版本指针失败，按扁平布局处理：path=%s error=%s",
+            paths.current,
+            exc,
+        )
+        return None
+    if not _is_safe_version_name(raw):
+        logger.warning(
+            "索引版本指针内容非法，按扁平布局处理：path=%s value=%r",
+            paths.current,
+            raw,
+        )
+        return None
+    if not (paths.root / raw).is_dir():
+        logger.warning(
+            "索引版本指针指向的目录不存在，按扁平布局处理：version=%s path=%s",
+            raw,
+            paths.root / raw,
+        )
+        return None
+    return raw
+
+
+def active_index_dir(paths: IndexPaths) -> Path:
+    """返回当前活动的索引正文目录（版本目录或旧版扁平 ``index/``）。"""
+    version = read_current_version(paths)
+    if version is None:
+        return paths.root
+    return paths.root / version
+
+
+def new_version_dir(paths: IndexPaths, *, now_ms: int | None = None) -> Path:
+    """返回一个尚不存在的 ``v-<毫秒>`` 版本目录路径（不创建）。"""
+    candidate = int(time.time() * 1000) if now_ms is None else now_ms
+    while True:
+        target = paths.root / f"{VERSION_PREFIX}{candidate}"
+        if not target.exists():
+            return target
+        # 同一毫秒内连续重建时顺延，保证目录名唯一。
+        candidate += 1
+
+
+def write_current_pointer(paths: IndexPaths, version: str) -> None:
+    """原子地把 ``current`` 指针切换到 ``version``。
+
+    只写入一个极小的指针文件，先写 ``current.tmp`` 再 ``os.replace``；这种
+    小文件重命名不会被其它实例常开的 ``filelist.db`` 连接阻塞，因此重建切换
+    不会出现 Windows ``WinError 32``。
+    """
+    if not _is_safe_version_name(version):
+        raise ValueError(f"非法的索引版本目录名：{version!r}")
+    target = paths.root / version
+    if not target.is_dir():
+        raise FileNotFoundError(f"索引版本目录不存在：{target}")
+    tmp = paths.current.with_name(f"{CURRENT_POINTER_NAME}.tmp")
+    try:
+        tmp.write_text(f"{version}\n", encoding="utf-8")
+        os.replace(tmp, paths.current)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def list_version_dirs(paths: IndexPaths) -> list[Path]:
+    """列出 ``index/`` 下所有版本目录，按名字（毫秒时间戳）升序。"""
+    try:
+        entries = list(paths.root.iterdir())
+    except OSError as exc:
+        logger.warning("枚举索引版本目录失败：root=%s error=%s", paths.root, exc)
+        return []
+    return sorted(
+        (
+            entry
+            for entry in entries
+            if entry.is_dir() and entry.name.startswith(VERSION_PREFIX)
+        ),
+        key=lambda entry: entry.name,
+    )
 
 
 def _git(cwd: Path, *args: str) -> str | None:
@@ -257,6 +368,7 @@ def ensure_index_dir(project_root: ProjectRoot) -> IndexPaths:
         graph=index_dir / "graph.json",
         lock=index_dir / ".index.lock",
         tmp=index_dir / "tmp",
+        current=index_dir / CURRENT_POINTER_NAME,
     )
     for directory in (paths.root, paths.vectors, paths.tmp):
         directory.mkdir(parents=True, exist_ok=True)
