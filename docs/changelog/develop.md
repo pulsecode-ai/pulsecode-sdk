@@ -107,3 +107,18 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
   uv run python tests/sdk/retrieval/bench_retrieval_baseline.py --files 300 --reps 3
 ```
+---
+
+## T35–T38 索引重建稳定性与检索设置页（2026-12-04，已合入 develop 并推送）
+
+| 任务 | 分支 | 改动摘要 | 验收 |
+|---|---|---|---|
+| T35 | `feature/T35-rebuild-atomic` | `rebuild` 由「逐文件 `os.replace` 换入」改为「版本目录 `<index>/v-<ts>/` + `index/current` 指针原子切换」；失败/取消时 `current` 不变、旧索引保持 `ready`（修复 Windows 下另一实例持有 `filelist.db` 时重建报 `WinError 32` 且状态变 `absent`）；兼容旧扁平索引并可在 rebuild 后迁移；`open_shared_manager` 增加 `registered_workspaces` 参数 | `pytest tests/sdk/retrieval/` **115 passed, 0 xfailed**；ruff 全过 |
+| T36 | `feature/T36-single-instance-api` | 同一项目根全进程复用单一 `IndexManager`（`IndexService`/`code_search` 改走 `open_shared_manager`）；`POST /api/retrieval/index/ensure` 增加 `background`（异步，返回 `accepted/building`）；新增只读 `GET /api/retrieval/index/resolve`（`project_root/mode/registered/exists/is_git`，不建目录、不 open） | 相关后端 **39 passed**；ruff 全过；T35+T36 联合集成 **21 passed** |
+| T37 | 同上 | `RetrievalClient`：`ensure(background)`、`resolve()`、`ensure` 联合返回 + `isRetrievalEnsureAccepted` 守卫、`RetrievalIndexStatus` 补 `first_build?`/`building_since?` | TS client build ✅、`retrieval-client.test.ts` **12 passed** |
+| T38 | `feature/T38-retrieval-settings` | 设置页：`SettingsDropdownInput` 工作区下拉（值取 id、label 名—路径）+ 自定义路径兜底；resolve 规范化提示；「建立索引」按钮（ensure background，absent/stale 高亮、building 禁用轮询）；错误映射 `INVALID_WORKSPACE/NEEDS_PROJECT_DIR/GITIGNORE_UNWRITABLE`；新增 10 个 i18n key（16 locale） | typecheck ✅、改动文件 eslint 0 error、检索相关 **19 passed** |
+| 附 | 前端 develop | 补提交漏跟踪的 `src/services/migrate-legacy-storage.ts`（`entry.client.tsx` 已引用，修复全新 checkout 构建失败） | — |
+
+**合入**：SDK `34dd56b4a`(T35) → `447725af8`(T36/T37)；前端 `30686435b`(迁移模块) → `2dafd32c5`(T38)。均已推送 `origin/develop`。
+
+**已知边界**：全量 `tests/agent_server/` 在本地 Windows 环境极慢（30 分钟仅 ~20%），本次以相关子集验证并留待 CI 跑全量；`clients/typescript` 全量 `npm test` 存在既有 `package-import` 并行超时（基线同样失败、单跑通过），非本次引入。`src/i18n/declaration.ts` 为 gitignore 的生成文件（`npm run make-i18n` 生成），无需提交。

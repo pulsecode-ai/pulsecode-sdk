@@ -552,3 +552,38 @@ curl -sS -X POST "$BASE/api/retrieval/index/rebuild/cancel" \
 | `MAX_FILE_BYTES` / `DEFAULT_MAX_FILES` | 1 MiB / 50,000 | `file_enum.py` |
 | `DEFAULT_WINDOW_LINES` / `OVERLAP` / `MAX_CHARS` | 60 / 15 / 1500 | `chunking.py` |
 | 向量后端取值 | `auto` / `memory` / `chroma` | `vector.build_vector_index` |
+---
+
+## 10. 重建原子化与检索设置页（T35–T38，2026-12-04）
+
+### 版本目录 + current 指针
+
+索引正文写入 `<项目根>/.pulsecode/index/v-<毫秒时间戳>/`，`index/current` 是极小的指针文件，记录当前活动版本目录名。
+
+```
+<项目根>/.pulsecode/index/
+├── current            # 指向活动版本目录名，如 v-1796385578266
+├── v-1796385578266/   # 活动版本：manifest.json / filelist.db / lexical.sqlite / graph.json / vectors/
+└── v-<older>/         # 旧版本（保留最近 1 个供回滚，更旧的惰性清理）
+```
+
+- `IndexManager.open()` 读 `current` 决定活动目录；无 `current`（旧扁平索引）时把 `index/` 本身当活动目录（向后兼容），一次 `rebuild` 后迁移为版本目录。
+- `rebuild()` 在 `v-<new>/` 完整构建，成功后**只原子替换 `current`**（`current.tmp` → `os.replace`）。失败/取消时 `current` 不变，旧索引继续 `ready`。
+- 由于不再 rename 正被占用的索引文件，Windows 下即使另一实例持有旧版本 `filelist.db`，也不会因 `WinError 32` 破坏索引。
+
+### 新增端点（T36）
+
+- `POST /api/retrieval/index/ensure` 支持 `background: true`：后台构建并立即返回 `{accepted, state:"building"}`；缺省仍为同步。
+- `GET /api/retrieval/index/resolve?workspace=`：只读解析，返回 `{project_root, mode, registered, exists, is_git}`，**不**打开索引、不建目录、不写 `.gitignore`。
+
+### 设置页「检索索引」（T38）
+
+设置 → 检索索引。工作区可用下拉（来自 `/api/workspaces`，值取 workspace id）+ 自定义绝对路径；输入下方展示 resolve 规范化根；提供「建立索引」（ensure background）与「重建索引」（rebuild）按钮，`building` 时 2s 轮询状态。
+
+### 故障恢复：重建失败后状态 `absent`
+
+若遇到历史 bug 留下的「manifest 被移走、新索引未换入」半截状态，恢复步骤：
+
+1. **先停 agent-server**（释放 `filelist.db` 句柄），确认没有其它实例/进程持有该项目的 `.pulsecode/index`。
+2. 查看 `index/`：若存在 `current` 指向的可用版本目录，索引即有效，只需清理残留 `tmp-rebuild/`、空 `old-*` 目录。
+3. 若 `current`/可用版本目录/`manifest.json` 均缺失：删除整个 `.pulsecode/index` 目录，重启后点「建立索引」（或重新添加工作区/发消息）触发一次全量重建。索引可重建，删除不丢失源码数据。
