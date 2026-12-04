@@ -131,6 +131,27 @@ class FakeIndexService:
         self.calls.append(("impact", path))
         return {"path": path, "upstream": [], "downstream": []}
 
+    def ensure_background(
+        self, workspace: str, *, registered: list[str] | None = None
+    ) -> None:
+        self.calls.append(("ensure_background", workspace))
+
+    async def resolve(
+        self,
+        workspace: str,
+        *,
+        exists: bool,
+        registered: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self.calls.append(("resolve", {"workspace": workspace, "exists": exists}))
+        return {
+            "project_root": workspace,
+            "mode": "plain",
+            "registered": list(registered or []),
+            "exists": exists,
+            "is_git": False,
+        }
+
 
 class FakeWorkspacesStore:
     def load(self) -> None:
@@ -226,6 +247,53 @@ def test_index_ensure_forwards_force(
     )
     assert forced.status_code == 200
     assert service.calls[-1] == ("ensure", {"workspace": resolved, "force": True})
+
+
+def test_index_ensure_background_returns_accepted_without_building(
+    client: TestClient, service: FakeIndexService, tmp_path: Any
+) -> None:
+    resolved = str(tmp_path.resolve())
+
+    response = client.post(
+        "/api/retrieval/index/ensure",
+        json={"workspace": str(tmp_path), "background": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"accepted": True, "state": "building"}
+    # 后台分支只提交 ensure_background，不再同步调用 ensure。
+    assert service.calls == [("ensure_background", resolved)]
+
+
+def test_index_resolve_reports_existing_and_missing_paths(
+    client: TestClient, service: FakeIndexService, tmp_path: Any
+) -> None:
+    resolved = str(tmp_path.resolve())
+
+    existing = client.get(
+        "/api/retrieval/index/resolve", params={"workspace": str(tmp_path)}
+    )
+    assert existing.status_code == 200
+    assert existing.json() == {
+        "project_root": resolved,
+        "mode": "plain",
+        "registered": [],
+        "exists": True,
+        "is_git": False,
+    }
+
+    missing_path = tmp_path / "missing"
+    missing = client.get(
+        "/api/retrieval/index/resolve", params={"workspace": str(missing_path)}
+    )
+    assert missing.status_code == 200
+    assert missing.json()["exists"] is False
+
+    invalid = client.get(
+        "/api/retrieval/index/resolve", params={"workspace": "not-a-workspace"}
+    )
+    assert invalid.status_code == 400
+    assert invalid.json()["detail"]["code"] == "INVALID_WORKSPACE"
 
 
 def test_index_rebuild_accepted_then_conflict(

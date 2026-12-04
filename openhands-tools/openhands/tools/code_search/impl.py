@@ -46,10 +46,15 @@ type ManagerFactory = Callable[[str], IndexManagerLike]
 
 
 def _open_manager(working_dir: str) -> IndexManagerLike:
-    """Open the real index manager lazily so tool registration stays cheap."""
-    from openhands.sdk.retrieval.manager import IndexManager
+    """Open the shared index manager lazily so tool registration stays cheap.
 
-    return IndexManager.open(working_dir)
+    ``open_shared_manager`` reuses one ``IndexManager`` per project root across
+    the agent server, conversation triggers and this tool, so a workspace never
+    ends up with several long-lived ``filelist.db`` connections.
+    """
+    from openhands.sdk.retrieval.manager import open_shared_manager
+
+    return open_shared_manager(working_dir)
 
 
 class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
@@ -66,7 +71,8 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
         Args:
             working_dir: Workspace directory the index belongs to. ``None``
                 means no workspace is available and every call reports an error.
-            manager_factory: Override for tests; defaults to ``IndexManager.open``.
+            manager_factory: Override for tests; defaults to
+                ``open_shared_manager``.
         """
         self.working_dir: Path | None = (
             Path(working_dir).resolve() if working_dir else None

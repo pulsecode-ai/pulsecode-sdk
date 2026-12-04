@@ -1,7 +1,14 @@
 import { HttpClient, HttpError, isHttpError } from '../client/http-client';
 import { AgentServerClient } from '../client/openhands-client';
-import { RetrievalClient } from '../client/retrieval-client';
-import type { RetrievalIndexStatus, RetrievalSearchResponse } from '../client/retrieval-client';
+import {
+  RetrievalClient,
+  isRetrievalEnsureAccepted,
+} from '../client/retrieval-client';
+import type {
+  RetrievalIndexStatus,
+  RetrievalResolveResponse,
+  RetrievalSearchResponse,
+} from '../client/retrieval-client';
 import { ConversationManager } from '../conversation/conversation-manager';
 
 const originalFetch = global.fetch;
@@ -31,6 +38,8 @@ const INDEX_STATUS: RetrievalIndexStatus = {
   updated_at: '2026-12-01T10:00:00Z',
   last_error: null,
   head_changed: false,
+  first_build: false,
+  building_since: null,
 };
 
 const SEARCH_RESPONSE: RetrievalSearchResponse = {
@@ -94,6 +103,39 @@ describe('RetrievalClient', () => {
     expect(first[1]).toMatchObject({ method: 'POST' });
     expect(JSON.parse(first[1].body)).toEqual({ workspace: 'ws-1' });
     expect(JSON.parse(second[1].body)).toEqual({ workspace: 'ws-1', force: true });
+  });
+
+  it('ensure forwards background and returns the accepted branch', async () => {
+    const accepted = { accepted: true, state: 'building' };
+    global.fetch = vi.fn().mockResolvedValue(jsonResponse(accepted)) as unknown as typeof fetch;
+
+    const client = new RetrievalClient({ host: 'http://example.com' });
+    const result = await client.ensure({ workspace: 'ws-1', background: true });
+
+    expect(isRetrievalEnsureAccepted(result)).toBe(true);
+    expect(result).toEqual(accepted);
+    const call = (global.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(JSON.parse(call[1].body)).toEqual({ workspace: 'ws-1', background: true });
+  });
+
+  it('resolve queries the read-only resolve endpoint', async () => {
+    const resolved: RetrievalResolveResponse = {
+      project_root: '/workspace/project',
+      mode: 'git',
+      registered: ['/workspace/project'],
+      exists: true,
+      is_git: true,
+    };
+    global.fetch = vi.fn().mockResolvedValue(jsonResponse(resolved)) as unknown as typeof fetch;
+
+    const client = new RetrievalClient({ host: 'http://example.com' });
+    const result = await client.resolve('/workspace/project');
+
+    expect(result).toEqual(resolved);
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/retrieval/index/resolve?workspace=%2Fworkspace%2Fproject',
+      expect.objectContaining({ method: 'GET' })
+    );
   });
 
   it('rebuild posts cancel_if_running to the rebuild endpoint', async () => {
