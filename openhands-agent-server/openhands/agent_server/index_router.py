@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import time
@@ -25,6 +26,7 @@ from openhands.agent_server.dependencies import (
     get_workspaces_store,
 )
 from openhands.agent_server.index_service import (
+    BUILDING_STATE,
     IndexService,
     SearchMode,
     get_index_service,
@@ -58,6 +60,27 @@ class SearchRequest(SearchOptions):
 class EnsureRequest(BaseModel):
     workspace: str = Field(..., min_length=1, description=_WORKSPACE_DESCRIPTION)
     force: bool = Field(default=False, description="强制全量重建，忽略增量判定")
+    background: bool = Field(
+        default=False,
+        description="仅在后台触发建索引并立即返回，不等待构建完成",
+    )
+
+
+class EnsureAcceptedResponse(BaseModel):
+    """``ensure(background=true)`` 的受理响应。"""
+
+    accepted: bool = True
+    state: str = BUILDING_STATE
+
+
+class ResolveResponse(BaseModel):
+    """只读的项目根解析结果，不会打开索引或创建索引目录。"""
+
+    project_root: str
+    mode: str
+    registered: list[str]
+    exists: bool
+    is_git: bool
 
 
 class RebuildRequest(BaseModel):
@@ -158,6 +181,47 @@ async def _resolve_workspace(
         ) from exc
 
 
+async def _resolve_workspace_maybe_missing(
+    workspace: str, store: FileWorkspacesStore
+) -> tuple[str, list[str], bool]:
+    """解析 ``(路径, 已登记项目目录, 是否存在)``。
+
+    与 :func:`_resolve_workspace` 的 id / 绝对路径解析一致，但允许绝对路径
+    指向尚不存在的目录，供只读 ``resolve`` 端点返回 ``exists=false``。既不是
+    已登记 id、也不是绝对路径的输入仍按契约返回 400 ``INVALID_WORKSPACE``。
+    """
+
+    def read() -> tuple[str, list[str], bool]:
+        persisted = store.load()
+        items = (
+            [*persisted.workspaces, *persisted.workspace_parents]
+            if persisted is not None
+            else []
+        )
+        registered = [item.path for item in items]
+        raw = workspace.strip()
+        for item in items:
+            if item.id == raw:
+                path = Path(item.path).expanduser()
+                return str(path.resolve()), registered, path.is_dir()
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            raise Invalid(
+                {
+                    "code": "INVALID_WORKSPACE",
+                    "message": f"未知的 workspace 标识或路径：{workspace}",
+                }
+            )
+        return str(candidate.resolve()), registered, candidate.is_dir()
+
+    try:
+        return await run_store(read)
+    except OSError as exc:
+        raise OperationFailed(
+            {"code": "INDEX_IO_ERROR", "message": "无法读取工作区清单"}
+        ) from exc
+
+
 def _require_query(query: str) -> None:
     if not query.strip():
         raise Invalid({"code": "EMPTY_QUERY", "message": "query 不能为空"})
@@ -192,15 +256,40 @@ async def index_status(
     return await service.status(path, registered=registered)
 
 
-@retrieval_router.post("/index/ensure", response_model=IndexStatus)
+@retrieval_router.get("/index/resolve", response_model=ResolveResponse)
+@_endpoint("index_resolve")
+async def index_resolve(
+    workspace: Annotated[str, Query(min_length=1, description=_WORKSPACE_DESCRIPTION)],
+    service: Annotated[IndexService, Depends(get_index_service)],
+    store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+) -> ResolveResponse | JSONResponse:
+    """只读解析项目根，不打开索引、不创建索引目录、不写 .gitignore。"""
+    path, registered, exists = await _resolve_workspace_maybe_missing(workspace, store)
+    result = await service.resolve(path, exists=exists, registered=registered)
+    return ResolveResponse(**result)
+
+
+@retrieval_router.post(
+    "/index/ensure",
+    response_model=IndexStatus | EnsureAcceptedResponse,
+)
 @_endpoint("index_ensure")
 async def index_ensure(
     payload: EnsureRequest,
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
-) -> IndexStatus | JSONResponse:
-    """确保索引可用：必要时建立，``force`` 时全量重建。"""
+) -> IndexStatus | EnsureAcceptedResponse | JSONResponse:
+    """确保索引可用：必要时建立，``force`` 时全量重建。
+
+    ``background=true`` 时只提交后台建索引并立即返回 202 语义的受理响应，
+    不阻塞到构建完成；默认（``background=false``）保持原有同步语义。
+    """
     path, registered = await _resolve_workspace(payload.workspace, store)
+    if payload.background:
+        # ensure_background 内部会解析项目根（可能调起 git），放到线程执行避免
+        # 阻塞事件循环；它本身立即返回，不会等待索引构建完成。
+        await asyncio.to_thread(service.ensure_background, path, registered=registered)
+        return EnsureAcceptedResponse(accepted=True, state=BUILDING_STATE)
     return await service.ensure(path, force=payload.force, registered=registered)
 
 

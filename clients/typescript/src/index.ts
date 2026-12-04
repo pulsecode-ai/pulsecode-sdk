@@ -157,7 +157,7 @@ export { HttpClient, HttpError, isHttpError } from './client/http-client';
 export { HooksClient } from './client/hooks-client';
 export { MCPClient } from './client/mcp-client';
 export { WorkspacesClient } from './client/workspaces-client';
-export { RetrievalClient } from './client/retrieval-client';
+export { RetrievalClient, isRetrievalEnsureAccepted } from './client/retrieval-client';
 export {
   AGENT_SERVER_VERSION_ERROR_CODE,
   AgentServerFeatureRequirements,
@@ -330,6 +330,7 @@ export type {
   RetrievalCancelResponse,
   RetrievalChannelStates,
   RetrievalClientOptions,
+  RetrievalEnsureAcceptedResponse,
   RetrievalEnsureRequest,
   RetrievalImpactEntry,
   RetrievalImpactQuery,
@@ -338,6 +339,7 @@ export type {
   RetrievalIndexStatus,
   RetrievalRebuildRequest,
   RetrievalRebuildResponse,
+  RetrievalResolveResponse,
   RetrievalSearchHit,
   RetrievalSearchMode,
   RetrievalSearchOptions,

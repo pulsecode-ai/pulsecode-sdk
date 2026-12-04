@@ -33,6 +33,36 @@ export interface RetrievalIndexStatus {
   updated_at: string;
   last_error: string | null;
   head_changed: boolean;
+  /** `true` while the very first index build has not completed yet. */
+  first_build?: boolean;
+  /** ISO timestamp of the in-flight build start; `null` when idle. */
+  building_since?: string | null;
+}
+
+/** Accepted response for `ensure({ background: true })`. */
+export interface RetrievalEnsureAcceptedResponse {
+  accepted: boolean;
+  state: string;
+}
+
+/**
+ * Type guard for the background `ensure` branch. A synchronous `ensure`
+ * returns {@link RetrievalIndexStatus}, while a background request returns
+ * {@link RetrievalEnsureAcceptedResponse}.
+ */
+export function isRetrievalEnsureAccepted(
+  value: RetrievalIndexStatus | RetrievalEnsureAcceptedResponse
+): value is RetrievalEnsureAcceptedResponse {
+  return 'accepted' in value;
+}
+
+/** Read-only project-root resolution; never opens or creates the index. */
+export interface RetrievalResolveResponse {
+  project_root: string;
+  mode: string;
+  registered: string[];
+  exists: boolean;
+  is_git: boolean;
 }
 
 export interface RetrievalSearchHit {
@@ -89,6 +119,11 @@ export interface RetrievalEnsureRequest {
   workspace: string;
   /** Rebuild from scratch instead of using the incremental check. */
   force?: boolean;
+  /**
+   * Trigger the build in the background and return immediately with an
+   * accepted response. Defaults to the synchronous behaviour.
+   */
+  background?: boolean;
 }
 
 export interface RetrievalRebuildRequest {
@@ -161,14 +196,35 @@ export class RetrievalClient {
   /**
    * Make sure the index is usable, building it when needed.
    *
+   * With `background: true` the server submits the build and returns
+   * {@link RetrievalEnsureAcceptedResponse} immediately; otherwise it waits and
+   * returns the full {@link RetrievalIndexStatus}. Use
+   * {@link isRetrievalEnsureAccepted} to discriminate the result.
+   *
    * `POST /api/retrieval/index/ensure`
    */
-  async ensure(request: RetrievalEnsureRequest): Promise<RetrievalIndexStatus> {
+  async ensure(
+    request: RetrievalEnsureRequest
+  ): Promise<RetrievalIndexStatus | RetrievalEnsureAcceptedResponse> {
     const body: RetrievalEnsureRequest = { workspace: request.workspace };
     if (request.force !== undefined) body.force = request.force;
-    const response = await this.client.post<RetrievalIndexStatus>(
-      '/api/retrieval/index/ensure',
-      body
+    if (request.background !== undefined) body.background = request.background;
+    const response = await this.client.post<
+      RetrievalIndexStatus | RetrievalEnsureAcceptedResponse
+    >('/api/retrieval/index/ensure', body);
+    return response.data;
+  }
+
+  /**
+   * Resolve a workspace id or absolute path to its project root without
+   * opening the index, creating `.pulsecode`, or writing `.gitignore`.
+   *
+   * `GET /api/retrieval/index/resolve?workspace=...`
+   */
+  async resolve(workspace: string): Promise<RetrievalResolveResponse> {
+    const response = await this.client.get<RetrievalResolveResponse>(
+      '/api/retrieval/index/resolve',
+      { params: { workspace } }
     );
     return response.data;
   }

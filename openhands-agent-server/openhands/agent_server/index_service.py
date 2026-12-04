@@ -31,6 +31,7 @@ from openhands.sdk.retrieval import (
     SearchResponse,
     resolve_project_root,
 )
+from openhands.sdk.retrieval.manager import open_shared_manager
 
 
 if TYPE_CHECKING:
@@ -88,14 +89,17 @@ class IndexService:
         self._background_ensures: set[str] = set()
 
     def close(self) -> None:
-        """关闭全部缓存的管理器与线程池；重复调用安全。"""
+        """关闭线程池并清空缓存；重复调用安全。
+
+        ``_managers`` 缓存的是 ``open_shared_manager`` 返回的进程级共享实例，
+        生命周期由 SDK 的 ``close_shared_managers``（进程退出时 atexit）统一
+        管理。这里只丢弃引用，绝不能调用 ``manager.close()``，否则会提前关闭
+        会话触发器 / ``code_search`` 工具正在复用的同一实例。
+        """
         with self._lock:
-            managers = list(self._managers.values())
             self._managers.clear()
             self._ready_roots.clear()
             self._background_ensures.clear()
-        for manager in managers:
-            manager.close()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------------
@@ -115,6 +119,21 @@ class IndexService:
     ) -> IndexStatus:
         return await self._run(lambda: self._ensure(workspace, force, registered))
 
+    async def resolve(
+        self,
+        workspace: str,
+        *,
+        exists: bool,
+        registered: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """只读解析：返回项目根、模式、登记列表与存在性，不打开索引。
+
+        ``exists=False`` 表示路径本身不是现存目录；此时不做
+        ``resolve_project_root``（它对缺失路径会拒绝），直接按规范化路径与
+        ``plain`` 模式返回。``exists=True`` 时才调用 ``resolve_project_root``。
+        """
+        return await self._run(lambda: self._resolve(workspace, exists, registered))
+
     def ensure_background(
         self, workspace: str, *, registered: Sequence[str] | None = None
     ) -> None:
@@ -122,6 +141,8 @@ class IndexService:
 
         立即返回、不等待索引构建；同一工作区已有后台任务在跑时直接跳过。
         ``ensure`` 本身按 manifest 幂等：已 ready 的索引会快速返回，不会重建。
+        与 ``rebuild`` 的互斥在后台任务里按项目根判定（见
+        :meth:`_run_background_ensure`），避免这里同步解析项目根拖慢响应。
         失败只记录日志，不影响调用方（添加工作区的 HTTP 响应）。
         """
         path = os.path.expanduser(workspace)
@@ -143,7 +164,7 @@ class IndexService:
             logger.warning("索引服务已关闭，无法触发首次索引：workspace=%s", workspace)
             return
         future.add_done_callback(
-            lambda done, key=key: self._forget_background_ensure(key, done)
+            lambda done, task_key=key: self._forget_background_ensure(task_key, done)
         )
 
     async def search(
@@ -212,6 +233,33 @@ class IndexService:
         except OSError as exc:
             raise _io_error(exc) from exc
         self._mark_ready(root, result)
+        return result
+
+    def _resolve(
+        self,
+        workspace: str,
+        exists: bool,
+        registered: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        """解析项目根；只读，绝不打开索引或创建 ``.pulsecode``。"""
+        result: dict[str, Any] = {
+            "registered": list(registered or []),
+            "exists": exists,
+            "is_git": False,
+        }
+        if not exists:
+            result["project_root"] = os.path.abspath(os.path.expanduser(workspace))
+            result["mode"] = "plain"
+            return result
+        try:
+            project_root = resolve_project_root(
+                workspace, registered_workspaces=registered
+            )
+        except ProjectRootError as exc:
+            raise _project_root_error(exc) from exc
+        result["project_root"] = str(project_root.root)
+        result["mode"] = project_root.mode
+        result["is_git"] = project_root.mode in ("git", "worktree")
         return result
 
     def _search(
@@ -354,8 +402,19 @@ class IndexService:
     def _open_manager(
         self, workspace: str, registered: Sequence[str] | None
     ) -> IndexManager:
+        """通过 SDK 的进程级共享缓存打开管理器。
+
+        同一项目根在 REST 索引服务、会话触发器与 ``code_search`` 工具之间
+        复用同一个 ``IndexManager``，避免每个持有者各开一套 ``filelist.db``
+        常开连接（Windows 下会导致 rebuild 改名失败）。
+        """
         try:
-            return IndexManager.open(workspace, registered_workspaces=registered)
+            try:
+                return open_shared_manager(workspace, registered_workspaces=registered)
+            except TypeError:
+                # T35 合入前 SDK 的 open_shared_manager 还没有
+                # registered_workspaces 参数；兼容旧签名以便先落地本改动。
+                return open_shared_manager(workspace)
         except ProjectRootError as exc:
             raise _project_root_error(exc) from exc
         except OSError as exc:
@@ -400,6 +459,13 @@ class IndexService:
         """后台执行一次 ensure；异常只记录，绝不回抛给调用方。"""
         try:
             root, manager = self._manager_for(workspace, registered)
+            with self._lock:
+                rebuild = self._rebuild_jobs.get(root)
+                rebuilding = rebuild is not None and not rebuild.done()
+            if rebuilding:
+                # 重建完成后索引即为 ready，无需再跑一次 ensure。
+                logger.info("跳过首次索引：该工作区正在重建：root=%s", root)
+                return
             status = manager.ensure()
             self._mark_ready(root, status)
             logger.info(
