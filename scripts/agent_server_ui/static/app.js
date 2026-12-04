@@ -570,12 +570,15 @@ class OpenHandsWebChat {
             initialMessage: this.initialMessageInput.value,
             jsonParameters: this.jsonParametersInput.value
         };
-        localStorage.setItem('openhandsDialogSettings', JSON.stringify(settings));
+        localStorage.setItem('pulsecodeDialogSettings', JSON.stringify(settings));
     }
 
     loadDialogSettings() {
         try {
-            const saved = localStorage.getItem('openhandsDialogSettings');
+            // Read the new key first, falling back to the legacy key so existing settings survive.
+            const saved =
+                localStorage.getItem('pulsecodeDialogSettings') ||
+                localStorage.getItem('openhandsDialogSettings');
             if (saved) {
                 const settings = JSON.parse(saved);
                 this.initialMessageInput.value = settings.initialMessage || '';
