@@ -89,6 +89,7 @@ async def test_ensure_background_failure_is_logged_not_raised(
     caplog.set_level(logging.WARNING)
     try:
         service.ensure_background(str(bare), registered=[str(bare)])
+        messages: list[str] = []
         for _ in range(100):
             messages = [record.getMessage() for record in caplog.records]
             if any("工作区首次索引失败" in message for message in messages):

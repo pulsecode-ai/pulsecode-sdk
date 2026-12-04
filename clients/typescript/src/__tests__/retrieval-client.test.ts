@@ -1,9 +1,6 @@
 import { HttpClient, HttpError, isHttpError } from '../client/http-client';
 import { AgentServerClient } from '../client/openhands-client';
-import {
-  RetrievalClient,
-  isRetrievalEnsureAccepted,
-} from '../client/retrieval-client';
+import { RetrievalClient, isRetrievalEnsureAccepted } from '../client/retrieval-client';
 import type {
   RetrievalIndexStatus,
   RetrievalResolveResponse,

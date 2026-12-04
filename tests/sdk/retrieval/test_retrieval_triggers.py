@@ -3,8 +3,9 @@
 import threading
 import time
 from collections.abc import Callable
+from typing import cast
 
-from openhands.sdk.retrieval.manager import RetrievalTriggerController
+from openhands.sdk.retrieval.manager import IndexManager, RetrievalTriggerController
 
 
 class _FakeManager:
@@ -42,7 +43,7 @@ def _controller(
     tmp_path, manager: _FakeManager, **kwargs
 ) -> RetrievalTriggerController:
     return RetrievalTriggerController(
-        tmp_path, manager_factory=lambda: manager, **kwargs
+        tmp_path, manager_factory=lambda: cast(IndexManager, manager), **kwargs
     )
 
 
@@ -126,7 +127,9 @@ def test_disabled_by_environment(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PULSECODE_RETRIEVAL_TRIGGERS", "0")
     manager = _FakeManager()
     controller = RetrievalTriggerController(
-        tmp_path, manager_factory=lambda: manager, terminal_debounce=0.05
+        tmp_path,
+        manager_factory=lambda: cast(IndexManager, manager),
+        terminal_debounce=0.05,
     )
     try:
         controller.start()

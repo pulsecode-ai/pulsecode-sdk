@@ -209,9 +209,10 @@ export class RetrievalClient {
     const body: RetrievalEnsureRequest = { workspace: request.workspace };
     if (request.force !== undefined) body.force = request.force;
     if (request.background !== undefined) body.background = request.background;
-    const response = await this.client.post<
-      RetrievalIndexStatus | RetrievalEnsureAcceptedResponse
-    >('/api/retrieval/index/ensure', body);
+    const response = await this.client.post<RetrievalIndexStatus | RetrievalEnsureAcceptedResponse>(
+      '/api/retrieval/index/ensure',
+      body
+    );
     return response.data;
   }
 
