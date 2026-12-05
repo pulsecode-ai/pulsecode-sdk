@@ -196,8 +196,17 @@ def test_rebuild_prunes_older_versions(tmp_path: Path) -> None:
     assert not (index_dir / versions[0]).is_dir()
 
 
-def test_open_shared_manager_passes_registered_workspaces(tmp_path: Path) -> None:
+def test_open_shared_manager_passes_registered_workspaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """open_shared_manager 把 registered_workspaces 透传给项目根解析与 open。"""
+    from openhands.sdk.retrieval import manager as manager_module
+    from openhands.sdk.retrieval.vector import NullEmbedder
+
+    # 生产链路改为必需真实向量嵌入器；此用例只验证工作区透传，注入空实现以避免联网。
+    monkeypatch.setattr(
+        manager_module, "_build_default_embedder", lambda: NullEmbedder()
+    )
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "alpha.py").write_text(ALPHA, encoding="utf-8")

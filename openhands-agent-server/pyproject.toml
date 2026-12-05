@@ -10,7 +10,7 @@ dependencies = [
   "certifi>=2026.10.19",  # eMudhra CA distrust: GHSA-6q48-6c7w-9gw2
   "docker>=7.2.0,<8",
   "fastapi>=0.104",
-  "openhands-sdk",
+  "openhands-sdk[retrieval]",
   "openhands-tools",
   "openai>=2.33.0,<3",
   "pydantic>=2.14.3",
