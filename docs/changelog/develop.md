@@ -122,3 +122,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 **合入**：SDK `34dd56b4a`(T35) → `447725af8`(T36/T37)；前端 `30686435b`(迁移模块) → `2dafd32c5`(T38)。均已推送 `origin/develop`。
 
 **已知边界**：全量 `tests/agent_server/` 在本地 Windows 环境极慢（30 分钟仅 ~20%），本次以相关子集验证并留待 CI 跑全量；`clients/typescript` 全量 `npm test` 存在既有 `package-import` 并行超时（基线同样失败、单跑通过），非本次引入。`src/i18n/declaration.ts` 为 gitignore 的生成文件（`npm run make-i18n` 生成），无需提交。
+
+## 2026-12-06 修复：生产链路向量路装配（真三路）
+
+- **缺陷**：`open_shared_manager` 从不向 `IndexManager.open` 传 `embedder`/`vector_backend`，向量通道在生产链路恒 `unavailable`，三路索引实际只有「词法 + 图」两路；只有测试/bench 脚本手动传 `LLMEmbedder` 才真三路。
+- **修复**：`open_shared_manager` 构造 `LLMEmbedder(BAAI/bge-m3)` 并以 `vector_backend="chroma"` 装配，缺 key/chromadb 直接抛错（`EmbeddingError`/`ChromaUnavailable`），**不降级为两路**。`openhands-sdk` 新增 `retrieval` 可选依赖 `chromadb>=1.5.8,<1.6`，`openhands-agent-server` 默认依赖 `openhands-sdk[retrieval]`（可安装、可分发）；前端 `dev-safe.mjs` 向 agent-server 注入 `SILICONFLOW_API_KEY`。
+- **分支**：SDK `fix/retrieval-vector-wiring`、前端 `fix/retrieval-siliconflow-key`。
+- **验收**：在 `D:\projects\huizhitong-agent` 实建索引 `channels={lexical:ok, vector:ok, graph:ok}`、`embedding_model=BAAI/bge-m3`、向量 **483** 条、hybrid 检索「这个项目怎么启动」`took_ms=215`；`pytest tests/sdk/retrieval/` **112 passed, 2 skipped**（含 1 例按新行为适配后通过）；`ruff format --check` / `ruff check` 通过；`uv.lock` 已更新（新增 chromadb 依赖子树）。
