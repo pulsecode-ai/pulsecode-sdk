@@ -88,6 +88,7 @@ from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
     Embedder,
     EmbeddingError,
+    LLMEmbedder,
     NullEmbedder,
     VectorHit,
     VectorIndex,
@@ -116,6 +117,8 @@ _FILELIST_FILENAME = "filelist.db"
 _LEXICAL_FILENAME = "lexical.sqlite"
 _VECTORS_DIRNAME = "vectors"
 _MANIFEST_FILENAME = "manifest.json"
+# 生产链路默认使用的真实向量嵌入模型；缺 key 时由 LLMEmbedder 抛错而非降级。
+_DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 
 # 后缀 -> 语言标识；未收录的后缀取去点的小写后缀。
 _LANGUAGES: dict[str, str] = {
@@ -1473,6 +1476,11 @@ _SHARED_MANAGERS: dict[str, "IndexManager"] = {}
 _SHARED_MANAGERS_LOCK = threading.Lock()
 
 
+def _build_default_embedder() -> Embedder:
+    """按环境构造真实向量嵌入器；缺配置直接抛错，绝不降级为 NullEmbedder。"""
+    return LLMEmbedder(model=_DEFAULT_EMBEDDING_MODEL)
+
+
 def open_shared_manager(
     working_dir: str | Path,
     *,
@@ -1488,6 +1496,7 @@ def open_shared_manager(
         registered_workspaces: 非 Git 目录的项目白名单，透传给
             :meth:`IndexManager.open` 与项目根解析。
     """
+
     resolved = Path(working_dir).resolve()
     key = str(
         resolve_project_root(resolved, registered_workspaces=registered_workspaces).root
@@ -1496,7 +1505,13 @@ def open_shared_manager(
         manager = _SHARED_MANAGERS.get(key)
         if manager is not None:
             return manager
-    candidate = IndexManager.open(resolved, registered_workspaces=registered_workspaces)
+    candidate = IndexManager.open(
+        resolved,
+        registered_workspaces=registered_workspaces,
+        embedder=_build_default_embedder(),
+        vector_backend="chroma",
+        embedding_model=_DEFAULT_EMBEDDING_MODEL,
+    )
     with _SHARED_MANAGERS_LOCK:
         existing = _SHARED_MANAGERS.get(key)
         if existing is not None:
