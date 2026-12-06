@@ -129,3 +129,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：`open_shared_manager` 构造 `LLMEmbedder(BAAI/bge-m3)` 并以 `vector_backend="chroma"` 装配，缺 key/chromadb 直接抛错（`EmbeddingError`/`ChromaUnavailable`），**不降级为两路**。`openhands-sdk` 新增 `retrieval` 可选依赖 `chromadb>=1.5.8,<1.6`，`openhands-agent-server` 默认依赖 `openhands-sdk[retrieval]`（可安装、可分发）；前端 `dev-safe.mjs` 向 agent-server 注入 `SILICONFLOW_API_KEY`。
 - **分支**：SDK `fix/retrieval-vector-wiring`、前端 `fix/retrieval-siliconflow-key`。
 - **验收**：在 `D:\projects\huizhitong-agent` 实建索引 `channels={lexical:ok, vector:ok, graph:ok}`、`embedding_model=BAAI/bge-m3`、向量 **483** 条、hybrid 检索「这个项目怎么启动」`took_ms=215`；`pytest tests/sdk/retrieval/` **112 passed, 2 skipped**（含 1 例按新行为适配后通过）；`ruff format --check` / `ruff check` 通过；`uv.lock` 已更新（新增 chromadb 依赖子树）。
+
+## 2026-12-06 code_search 纳入默认工具集 + 优先检索引导
+
+- **背景**：`code_search` 此前仅存在于 planning preset，默认会话工具集与系统提示都不含检索 → 正常对话不调用三路索引，「靠索引快速定位代码」的亮点在默认场景用不上。
+- **改动**：`openhands-sdk/.../tool/defaults.py` 的 `DEFAULT_EXEC_TOOL_NAMES` 增加 `code_search`（工具目录 `in_default_set=True`，前端默认 agent profile 自动启用）；`openhands-tools/.../preset/default.py` 同步注册并加入 `get_default_tools`（与 defaults 锁步）；`CodeSearchTool` 增加 `prompt_guidance`（`<CODE_SEARCH>`），工具加载即注入 `<TOOL_GUIDANCE>`，引导「定位代码/找符号优先 code_search，grep/read 兜底」。
+- **验证**：`DEFAULT_EXEC_TOOL_NAMES` 含 code_search；`list_tool_catalog()` 中 code_search `in_default_set=True`；`AgentSettings(tools=None).create_agent()` 的 `agent.tools` 含 code_search；受影响的默认工具集测试同步后全过（cross/defaults/launch/profiles/settings **430 passed**、browser_toolset **22 passed**、agent_server 目标用例 **16 passed**）；`ruff format`/`ruff check` 通过。
