@@ -27,6 +27,7 @@ DEFAULT_EXEC_TOOL_NAMES: tuple[str, ...] = (
     "terminal",
     "file_editor",
     "task_tracker",
+    "code_search",
 )
 """Names of the standard exec tools every default OpenHands agent gets."""
 

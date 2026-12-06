@@ -370,8 +370,17 @@ class TestProfileLaunch:
     @pytest.mark.parametrize(
         ("browser", "expected"),
         [
-            (True, {"terminal", "file_editor", "task_tracker", "browser_tool_set"}),
-            (False, {"terminal", "file_editor", "task_tracker"}),
+            (
+                True,
+                {
+                    "terminal",
+                    "file_editor",
+                    "task_tracker",
+                    "code_search",
+                    "browser_tool_set",
+                },
+            ),
+            (False, {"terminal", "file_editor", "task_tracker", "code_search"}),
         ],
     )
     @pytest.mark.asyncio

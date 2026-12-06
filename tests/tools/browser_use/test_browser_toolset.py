@@ -569,6 +569,7 @@ def test_migrated_profile_with_pinned_browser_resolves_on_browserless_runtime():
         "terminal",
         "file_editor",
         "task_tracker",
+        "code_search",
         "browser_tool_set",
         "task_tool_set",
         "switch_llm",

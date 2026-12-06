@@ -16,6 +16,7 @@ from openhands.sdk.tool.defaults import (
 
 
 def test_default_exec_names_match_tool_classes() -> None:
+    from openhands.tools.code_search import CodeSearchTool
     from openhands.tools.file_editor import FileEditorTool
     from openhands.tools.task_tracker import TaskTrackerTool
     from openhands.tools.terminal import TerminalTool
@@ -24,6 +25,7 @@ def test_default_exec_names_match_tool_classes() -> None:
         TerminalTool.name,
         FileEditorTool.name,
         TaskTrackerTool.name,
+        CodeSearchTool.name,
     )
 
 
