@@ -65,6 +65,7 @@ def test_catalog_offers_the_stock_tools_a_profile_may_pick():
         "terminal",
         "file_editor",
         "task_tracker",
+        "code_search",
         "browser_tool_set",
         "switch_llm",
     }

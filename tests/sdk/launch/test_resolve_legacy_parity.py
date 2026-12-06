@@ -187,15 +187,29 @@ def test_openhands_resolves_to_settings_with_injected_llm(
     agent = settings.create_agent()
     assert isinstance(agent, Agent)
     # Delegation is a tool the profile selects, not a switch on the side.
-    assert [t.name for t in agent.tools] == ["terminal", "file_editor", "task_tracker"]
+    assert [t.name for t in agent.tools] == [
+        "terminal",
+        "file_editor",
+        "task_tracker",
+        "code_search",
+    ]
     assert "SwitchLLMTool" in agent.include_default_tools
 
 
 @pytest.mark.parametrize(
     ("browser_available", "expected"),
     [
-        (False, ["terminal", "file_editor", "task_tracker"]),
-        (True, ["terminal", "file_editor", "task_tracker", "browser_tool_set"]),
+        (False, ["terminal", "file_editor", "task_tracker", "code_search"]),
+        (
+            True,
+            [
+                "terminal",
+                "file_editor",
+                "task_tracker",
+                "code_search",
+                "browser_tool_set",
+            ],
+        ),
     ],
 )
 def test_openhands_resolves_default_exec_tools(

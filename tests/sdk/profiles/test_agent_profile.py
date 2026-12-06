@@ -439,6 +439,7 @@ def test_v1_profile_migrates_legacy_embedded_skills(skills: list[object]) -> Non
                 "terminal",
                 "file_editor",
                 "task_tracker",
+                "code_search",
                 "browser_tool_set",
                 "task_tool_set",
                 "switch_llm",
@@ -446,7 +447,13 @@ def test_v1_profile_migrates_legacy_embedded_skills(skills: list[object]) -> Non
         ),
         (
             {"enable_switch_llm_tool": False},
-            ["terminal", "file_editor", "task_tracker", "browser_tool_set"],
+            [
+                "terminal",
+                "file_editor",
+                "task_tracker",
+                "code_search",
+                "browser_tool_set",
+            ],
         ),
     ],
 )
@@ -484,6 +491,7 @@ def test_v2_sub_agents_switch_pins_the_standard_set_plus_delegation() -> None:
         "terminal",
         "file_editor",
         "task_tracker",
+        "code_search",
         "browser_tool_set",
         "task_tool_set",
         "switch_llm",
@@ -552,6 +560,7 @@ def test_v2_switch_llm_turned_off_pins_a_list_without_it() -> None:
         "terminal",
         "file_editor",
         "task_tracker",
+        "code_search",
         "browser_tool_set",
     ]
 
@@ -608,6 +617,7 @@ _PINNED_WITH_SUB_AGENTS = [
     "terminal",
     "file_editor",
     "task_tracker",
+    "code_search",
     "browser_tool_set",
     "task_tool_set",
     "switch_llm",
