@@ -56,10 +56,10 @@ def get_default_tools(
     from openhands.tools.terminal import TerminalTool
 
     tools = [
+        Tool(name=CodeSearchTool.name),
         Tool(name=TerminalTool.name),
         Tool(name=FileEditorTool.name),
         Tool(name=TaskTrackerTool.name),
-        Tool(name=CodeSearchTool.name),
     ]
     if enable_browser:
         from openhands.tools.browser_use import BrowserToolSet

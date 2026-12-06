@@ -1179,10 +1179,10 @@ def test_create_agent_defaults_tools_when_none() -> None:
     assert settings.tools is None
     agent = settings.create_agent()
     assert [t.name for t in agent.tools] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
     ]
     assert "SwitchLLMTool" in agent.include_default_tools
 
@@ -1342,10 +1342,10 @@ def test_v6_settings_pin_the_standard_set_the_server_launches() -> None:
 
     assert isinstance(settings, OpenHandsAgentSettings)
     assert [t.name for t in settings.tools or []] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
         "browser_tool_set",
         "task_tool_set",
         "switch_llm",
@@ -1353,10 +1353,10 @@ def test_v6_settings_pin_the_standard_set_the_server_launches() -> None:
 
 
 _PINNED_WITH_SUB_AGENTS = [
+    "code_search",
     "terminal",
     "file_editor",
     "task_tracker",
-    "code_search",
     "browser_tool_set",
     "task_tool_set",
     "switch_llm",
@@ -1376,10 +1376,10 @@ _PINNED_WITH_SUB_AGENTS = [
         (
             {"enable_switch_llm_tool": False},
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
             ],
         ),

@@ -1301,10 +1301,10 @@ def test_materialize_reports_the_tools_a_launch_would_build(
         body = client_with_llm_store.post("/api/agent-profiles/p/materialize").json()
 
     assert [t["name"] for t in body["resolved_settings"]["tools"]] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
         "browser_tool_set",
         "switch_llm",
     ]
@@ -1356,10 +1356,10 @@ def test_materialize_draft_takes_precedence_over_the_stored_profile(
 
     assert drafted["resolved_settings"]["tools"] == []
     assert [t["name"] for t in stored["resolved_settings"]["tools"]] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
         "switch_llm",
     ]
 

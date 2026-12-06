@@ -188,10 +188,10 @@ def test_openhands_resolves_to_settings_with_injected_llm(
     assert isinstance(agent, Agent)
     # Delegation is a tool the profile selects, not a switch on the side.
     assert [t.name for t in agent.tools] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
     ]
     assert "SwitchLLMTool" in agent.include_default_tools
 
@@ -199,14 +199,14 @@ def test_openhands_resolves_to_settings_with_injected_llm(
 @pytest.mark.parametrize(
     ("browser_available", "expected"),
     [
-        (False, ["terminal", "file_editor", "task_tracker", "code_search"]),
+        (False, ["code_search", "terminal", "file_editor", "task_tracker"]),
         (
             True,
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
             ],
         ),

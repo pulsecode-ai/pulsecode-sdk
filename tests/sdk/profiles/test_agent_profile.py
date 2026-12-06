@@ -436,10 +436,10 @@ def test_v1_profile_migrates_legacy_embedded_skills(skills: list[object]) -> Non
         (
             {"enable_sub_agents": True},
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
                 "task_tool_set",
                 "switch_llm",
@@ -448,10 +448,10 @@ def test_v1_profile_migrates_legacy_embedded_skills(skills: list[object]) -> Non
         (
             {"enable_switch_llm_tool": False},
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
             ],
         ),
@@ -488,10 +488,10 @@ def test_v2_sub_agents_switch_pins_the_standard_set_plus_delegation() -> None:
     assert isinstance(profile, OpenHandsAgentProfile)
     assert profile.schema_version == AGENT_PROFILE_SCHEMA_VERSION
     assert [tool.name for tool in profile.tools or []] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
         "browser_tool_set",
         "task_tool_set",
         "switch_llm",
@@ -557,10 +557,10 @@ def test_v2_switch_llm_turned_off_pins_a_list_without_it() -> None:
     )
     assert isinstance(profile, OpenHandsAgentProfile)
     assert [tool.name for tool in profile.tools or []] == [
+        "code_search",
         "terminal",
         "file_editor",
         "task_tracker",
-        "code_search",
         "browser_tool_set",
     ]
 
@@ -614,10 +614,10 @@ def test_v2_rejects_a_non_boolean_switch() -> None:
 
 
 _PINNED_WITH_SUB_AGENTS = [
+    "code_search",
     "terminal",
     "file_editor",
     "task_tracker",
-    "code_search",
     "browser_tool_set",
     "task_tool_set",
     "switch_llm",

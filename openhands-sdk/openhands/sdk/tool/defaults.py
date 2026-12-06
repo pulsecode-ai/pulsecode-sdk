@@ -24,12 +24,16 @@ if TYPE_CHECKING:
 
 
 DEFAULT_EXEC_TOOL_NAMES: tuple[str, ...] = (
+    "code_search",
     "terminal",
     "file_editor",
     "task_tracker",
-    "code_search",
 )
-"""Names of the standard exec tools every default OpenHands agent gets."""
+"""Names of the standard exec tools every default OpenHands agent gets.
+
+``code_search`` leads the set so the index-first workflow is the first tool the
+model sees; the rest follow in the historical order.
+"""
 
 BROWSER_TOOL_NAME = "browser_tool_set"
 """Name of the browser tool set, added only when ``enable_browser`` is set."""
