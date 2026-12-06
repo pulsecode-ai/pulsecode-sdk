@@ -5080,10 +5080,10 @@ async def test_refresh_persisted_conversation_only_decrypts_requested_record(
             True,
             None,
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
             ],
         ),
@@ -5091,9 +5091,9 @@ async def test_refresh_persisted_conversation_only_decrypts_requested_record(
             True,
             False,
             None,
-            ["terminal", "file_editor", "task_tracker", "code_search"],
+            ["code_search", "terminal", "file_editor", "task_tracker"],
         ),
-        (False, True, None, ["terminal", "file_editor", "task_tracker", "code_search"]),
+        (False, True, None, ["code_search", "terminal", "file_editor", "task_tracker"]),
         (True, True, [{"name": "terminal"}], ["terminal"]),
         (
             True,

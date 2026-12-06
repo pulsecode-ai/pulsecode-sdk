@@ -69,10 +69,27 @@ TOOL_DESCRIPTION = """Search the workspace code index.
 
 CODE_SEARCH_PROMPT_GUIDANCE = """\
 <CODE_SEARCH>
-* This workspace has a persistent, three-channel code index (lexical + vector + graph). The `code_search` tool queries it and returns ranked `path:start-end` hits in milliseconds.
-* To locate code, symbols, definitions, call sites, or to answer "where is X implemented / how does Y work", call `code_search` FIRST instead of scanning the repository with terminal `grep`/`find` or opening many files — on large repositories the index is dramatically faster and more precise.
-* Typical loop: `code_search` (use mode="hybrid") to find candidate locations -> `read_file` / `file_editor` to inspect the best hits -> fall back to `grep`/`glob` only when `code_search` returns nothing useful or you need an exact byte pattern.
-* Prefer several focused `code_search` queries over one broad filesystem search.
+**MANDATORY RULE — READ THIS BEFORE CALLING ANY OTHER TOOL.**
+* You MUST call `code_search` FIRST for every code-location task, including:
+  finding where something is implemented, how a feature works, a function /
+  class / symbol / definition / call site, or answering "where is X" and
+  "how does Y work".
+* You MUST NOT use `terminal` to locate code. `grep`, `rg`, `ag`, `find`,
+  `select-string`, recursive PowerShell `Get-ChildItem`, `dir /s`, `ls -R`,
+  `Get-Content`, `cat`, or `type` over source files are FORBIDDEN for locating
+  code or reading source. On workspaces with a ready index the terminal guard
+  blocks these commands and answers them with `code_search` results instead.
+* This workspace has a persistent, three-channel code index (lexical +
+  vector + graph). `code_search` queries it and returns ranked
+  `path:start-end` hits in milliseconds, which is orders of magnitude faster
+  and more precise than scanning the whole repository.
+* Required loop: `code_search` with mode="lexical" (fastest) -> if there are
+  no useful hits, `code_search` with mode="hybrid" (semantic) -> then
+  `read_file` / `file_editor` to inspect the best hits.
+* Only AFTER `code_search` returns nothing useful may you fall back to
+  `grep` / `glob` / filesystem listing, and only when you need an exact byte
+  pattern the index cannot express. Prefer several focused `code_search`
+  queries over one broad filesystem search.
 </CODE_SEARCH>"""  # noqa: E501
 
 

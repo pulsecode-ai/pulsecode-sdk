@@ -373,14 +373,14 @@ class TestProfileLaunch:
             (
                 True,
                 {
+                    "code_search",
                     "terminal",
                     "file_editor",
                     "task_tracker",
-                    "code_search",
                     "browser_tool_set",
                 },
             ),
-            (False, {"terminal", "file_editor", "task_tracker", "code_search"}),
+            (False, {"code_search", "terminal", "file_editor", "task_tracker"}),
         ],
     )
     @pytest.mark.asyncio

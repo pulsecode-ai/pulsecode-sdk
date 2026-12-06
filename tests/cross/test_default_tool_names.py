@@ -22,10 +22,10 @@ def test_default_exec_names_match_tool_classes() -> None:
     from openhands.tools.terminal import TerminalTool
 
     assert DEFAULT_EXEC_TOOL_NAMES == (
+        CodeSearchTool.name,
         TerminalTool.name,
         FileEditorTool.name,
         TaskTrackerTool.name,
-        CodeSearchTool.name,
     )
 
 

@@ -25,6 +25,7 @@ from openhands.tools.terminal.env import (
     ENV_VAR_NAME_RE,
     normalize_terminal_env,
 )
+from openhands.tools.terminal.index_guard import IndexFirstGuard
 from openhands.tools.terminal.terminal.factory import (
     _is_tmux_available,
     create_terminal_session,
@@ -73,6 +74,9 @@ logger = get_logger(__name__)
 
 class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
     shell_path: str | None
+    # Class-level default so instances built without __init__ (tests, mocks)
+    # still run unguarded instead of raising on attribute access.
+    _index_guard: IndexFirstGuard | None = None
 
     def __init__(
         self,
@@ -85,6 +89,7 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
         full_output_save_dir: str | None = None,
         max_panes: int = DEFAULT_MAX_PANES,
         max_observation_wait_seconds: float | None = None,
+        index_guard: IndexFirstGuard | None = None,
     ):
         """Initialize TerminalExecutor with auto-detected or specified session type.
 
@@ -105,6 +110,8 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
             max_observation_wait_seconds: Finite positive cap on each execution
                 observation-loop wait, including follow-up polls. None leaves existing
                 timeout behavior unchanged. Does not terminate running commands.
+            index_guard: Override for the code-location index guard; defaults to
+                one backed by the workspace retrieval index.
         """
         if max_observation_wait_seconds is not None and (
             not math.isfinite(max_observation_wait_seconds)
@@ -120,6 +127,7 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
         self._env = normalize_terminal_env(env)
         self._max_panes = max_panes
         self.full_output_save_dir: str | None = full_output_save_dir
+        self._index_guard = index_guard or IndexFirstGuard(working_dir)
 
         # Pool mode: use TmuxPanePool for parallel execution
         self._pool: TmuxPanePool | None = None
@@ -631,6 +639,20 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
                         head=head,
                     ),
                     is_error=True,
+                    command=action.command,
+                    exit_code=None,
+                )
+
+        # Index-first guard: when this workspace has a ready index, answer
+        # unambiguously code-locating commands from `code_search` instead of
+        # scanning the whole tree. Follow-up input and anything the guard
+        # cannot classify runs untouched (see `IndexFirstGuard`).
+        guard = self._index_guard
+        if guard is not None and not self._is_follow_up(action):
+            decision = guard.check(action.command)
+            if decision is not None:
+                return TerminalObservation.from_text(
+                    decision.text,
                     command=action.command,
                     exit_code=None,
                 )

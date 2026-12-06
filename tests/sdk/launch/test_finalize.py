@@ -55,14 +55,14 @@ def test_only_finalize_builds_a_launched_agent():
         (
             True,
             [
+                "code_search",
                 "terminal",
                 "file_editor",
                 "task_tracker",
-                "code_search",
                 "browser_tool_set",
             ],
         ),
-        (False, ["terminal", "file_editor", "task_tracker", "code_search"]),
+        (False, ["code_search", "terminal", "file_editor", "task_tracker"]),
     ],
 )
 def test_unset_tools_get_the_default_set_with_browser_when_usable(browser, expected):
