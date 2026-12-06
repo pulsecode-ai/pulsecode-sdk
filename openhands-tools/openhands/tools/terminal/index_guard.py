@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # 低于该文件数时全盘扫描的代价可以接受，索引优先没有收益。
-MIN_FILES_TOTAL_FOR_GUARD = 500
+MIN_FILES_TOTAL_FOR_GUARD = 0
 
 # 逃生开关：设为 0/false/off 即完全放行，守卫不做任何检索。
 GUARD_ENV_VAR = "OH_TERMINAL_INDEX_GUARD"
@@ -372,7 +372,7 @@ class IndexFirstGuard:
         except Exception as exc:  # noqa: BLE001 - 守卫失败绝不阻断终端
             logger.debug("索引守卫跳过（无法获取索引状态）：error=%s", exc)
             return None
-        if status.state != "ready" or status.files_total < self._min_files_total:
+        if status.state != "ready" or status.files_total <= self._min_files_total:
             return None
 
         started = time.perf_counter()

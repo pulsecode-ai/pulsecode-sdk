@@ -3,7 +3,7 @@
 The guard answers unambiguously code-locating terminal commands from the
 workspace retrieval index when it is ready, and lets every other command run.
 These tests pin both sides: the command classifier (so ordinary build/test/
-config commands are never intercepted) and the performance-based branch (small
+config commands are never intercepted) and the performance-based branch (empty
 or unready workspaces always fall through to the original command).
 """
 
@@ -216,9 +216,9 @@ def test_empty_index_results_run_the_original_command() -> None:
     assert manager.calls == [("foo", "lexical"), ("foo", "hybrid")]
 
 
-def test_small_workspace_runs_the_original_command() -> None:
+def test_empty_workspace_runs_the_original_command() -> None:
     manager = _FakeManager(
-        status=_status(files_total=120),
+        status=_status(files_total=0),
         responses={"lexical": _response("foo", "lexical", [_hit()])},
     )
 
