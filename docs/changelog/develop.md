@@ -135,3 +135,14 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **背景**：`code_search` 此前仅存在于 planning preset，默认会话工具集与系统提示都不含检索 → 正常对话不调用三路索引，「靠索引快速定位代码」的亮点在默认场景用不上。
 - **改动**：`openhands-sdk/.../tool/defaults.py` 的 `DEFAULT_EXEC_TOOL_NAMES` 增加 `code_search`（工具目录 `in_default_set=True`，前端默认 agent profile 自动启用）；`openhands-tools/.../preset/default.py` 同步注册并加入 `get_default_tools`（与 defaults 锁步）；`CodeSearchTool` 增加 `prompt_guidance`（`<CODE_SEARCH>`），工具加载即注入 `<TOOL_GUIDANCE>`，引导「定位代码/找符号优先 code_search，grep/read 兜底」。
 - **验证**：`DEFAULT_EXEC_TOOL_NAMES` 含 code_search；`list_tool_catalog()` 中 code_search `in_default_set=True`；`AgentSettings(tools=None).create_agent()` 的 `agent.tools` 含 code_search；受影响的默认工具集测试同步后全过（cross/defaults/launch/profiles/settings **430 passed**、browser_toolset **22 passed**、agent_server 目标用例 **16 passed**）；`ruff format`/`ruff check` 通过。
+
+## 2026-12-06 强制索引优先：终端代码定位命令改走 code_search
+
+- **背景**：`code_search` 已进默认工具集且有软引导，但实测 deepseek-v4.1-flash 面对「这个项目怎么启动」仍 11 次 terminal 全盘扫描、0 次 code_search；软提示对遵循性弱的模型无效。
+- **改动**：
+  - 新增 `openhands-tools/.../terminal/index_guard.py`：识别 grep/rg/ag/find/递归 ls/Get-ChildItem/Get-Content 等「代码定位类」命令；工作区索引 ready 且文件数≥500 时先 code_search(lexical，毫秒级)命中即返回并引导改用 code_search，无果再 hybrid；索引未就绪/无索引/小仓/无法判定/build-test-git-读配置 一律放行；异常放行。逃生开关 `OH_TERMINAL_INDEX_GUARD=0`。
+  - `TerminalExecutor` 执行前接入守卫（is_input / follow-up 不拦；class 默认 None 兼容未走 __init__ 的测试实例）。
+  - `code_search` 的 `prompt_guidance` 改为强硬规程（必须先 code_search、禁止用 terminal 定位代码）。
+  - 默认工具集把 `code_search` 置首位（defaults 与 preset 锁步）；回退 browser 默认关闭以控制回归面。
+- **实测依据**：huizhitong-agent（10643 文件）全盘 grep 18.5s vs code_search lexical 6ms / hybrid 753ms(中文)，有索引时索引完胜。
+- **门禁**：ruff format/check 通过；pytest test_index_guard + cross + literal_arg_guard **77 passed**。
