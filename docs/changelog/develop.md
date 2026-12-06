@@ -146,3 +146,6 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
   - 默认工具集把 `code_search` 置首位（defaults 与 preset 锁步）；回退 browser 默认关闭以控制回归面。
 - **实测依据**：huizhitong-agent（10643 文件）全盘 grep 18.5s vs code_search lexical 6ms / hybrid 753ms(中文)，有索引时索引完胜。
 - **门禁**：ruff format/check 通过；pytest test_index_guard + cross + literal_arg_guard **77 passed**。
+
+### 2026-12-06 修订：索引守卫改为「索引 ready 就走索引」
+- 去掉 `MIN_FILES_TOTAL_FOR_GUARD=500` 门槛（`files_total` 只统计被索引的源码数，与全盘扫描代价不符：huizhitong 索引 160 文件、但目录含 venv/依赖 1 万+ 文件、全盘 grep 18.5s）。现判据：**索引 `ready` 且非空（files_total>0）即拦截代码定位命令走 code_search**；仅空索引(files_total=0)/未就绪/无索引 才放行。测试 `test_index_guard` 同步（48 passed）。
