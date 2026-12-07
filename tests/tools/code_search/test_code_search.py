@@ -179,6 +179,7 @@ def test_search_without_hits_suggests_rebuild(tmp_path: Path) -> None:
     assert observation.results_count == 0
     assert "未命中" in observation.text
     assert "rebuild" in observation.text
+    assert [call["mode"] for call in manager.search_calls] == ["graph", "hybrid"]
 
 
 def test_status_renders_coverage_and_channels(tmp_path: Path) -> None:
@@ -283,5 +284,29 @@ def test_search_uses_resolved_mode_for_auto_and_explicit_queries(
     assert [call["mode"] for call in manager.search_calls] == [
         "graph",
         "hybrid",
+        "hybrid",
         "graph",
+        "hybrid",
     ]
+
+
+def test_graph_zero_hits_falls_back_to_hybrid(tmp_path: Path) -> None:
+    manager = _FakeManager(hits=[])
+    executor = CodeSearchExecutor(tmp_path, manager_factory=lambda _: manager)
+
+    observation = executor(CodeSearchAction(action="search", query="review_pr"))
+
+    assert observation.results_count == 0
+    assert [call["mode"] for call in manager.search_calls] == ["graph", "hybrid"]
+
+
+def test_graph_with_hits_does_not_fall_back(tmp_path: Path) -> None:
+    manager = _FakeManager(
+        hits=[_make_hit(sources=["lexical"], score=0.5, snippet="def run(): pass")]
+    )
+    executor = CodeSearchExecutor(tmp_path, manager_factory=lambda _: manager)
+
+    observation = executor(CodeSearchAction(action="search", query="review_pr"))
+
+    assert observation.results_count == 1
+    assert [call["mode"] for call in manager.search_calls] == ["graph"]
