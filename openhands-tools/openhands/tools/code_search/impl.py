@@ -130,6 +130,16 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
                     top_k=action.top_k,
                     path_filter=action.path_filter,
                 )
+                # graph mode is lexical+graph; an empty lexical set leaves graph
+                # no input, so retry all three channels to protect recall.
+                if resolved_mode == "graph" and not search_response.results:
+                    resolved_mode = "hybrid"
+                    search_response = self._get_manager().search(
+                        action.query,
+                        mode="hybrid",
+                        top_k=action.top_k,
+                        path_filter=action.path_filter,
+                    )
                 hits = len(search_response.results)
                 text = self._render_search(search_response)
             elif action.action == "rebuild":
