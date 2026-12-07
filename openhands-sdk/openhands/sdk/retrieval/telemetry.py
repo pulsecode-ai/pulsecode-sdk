@@ -22,8 +22,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ CSV_HEADER = [
     "lexical_ms",
     "vector_ms",
     "graph_ms",
+    "overhead_ms",
     "stale_retries",
     "hits",
     "top_score",
@@ -115,6 +117,8 @@ class _Session:
     started_at: datetime
     started_monotonic: float
     max_duration_s: int
+    tz: tzinfo
+    tz_label: str
     records: list[TelemetryRecord] = field(default_factory=list)
     truncated: bool = False
 
@@ -132,8 +136,45 @@ def now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
-def _now_local() -> datetime:
-    return datetime.now().astimezone()
+def _offset_label(tz: tzinfo) -> str:
+    """把时区渲染为 ``UTC+08:00`` 形式。"""
+    offset = datetime.now(tz=tz).utcoffset() or timedelta(0)
+    total_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def _resolve_timezone(
+    tz_name: str | None, utc_offset_minutes: int | None
+) -> tuple[tzinfo, str]:
+    """解析会话时区；IANA 名不可用时回退到偏移或服务器本地时区。
+
+    浏览器 ``getTimezoneOffset()`` 对 UTC+8 返回 ``-480``，与 ``timezone()``
+    的符号相反，因此这里对偏移取负。Windows 可能缺少 IANA 时区库，
+    ``ZoneInfo`` 会抛 ``ZoneInfoNotFoundError``，此时继续尝试偏移回退。
+    """
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name), tz_name
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            logger.warning(
+                "无法解析时区名（回退到偏移或本地时区）：timezone=%s error=%s",
+                tz_name,
+                exc,
+            )
+    if utc_offset_minutes is not None:
+        try:
+            zone = timezone(timedelta(minutes=-utc_offset_minutes))
+            return zone, _offset_label(zone)
+        except ValueError as exc:
+            logger.warning(
+                "无法解析 UTC 偏移（回退到本地时区）：offset_minutes=%s error=%s",
+                utc_offset_minutes,
+                exc,
+            )
+    local = datetime.now().astimezone().tzinfo or UTC
+    return local, _offset_label(local)
 
 
 def _monotonic_now() -> float:
@@ -168,36 +209,77 @@ def _format_channels(channels: Any) -> str:
     return ",".join(f"{key}:{value}" for key, value in items)
 
 
-def _filename_for(started_at: datetime) -> str:
-    local = started_at.astimezone()
+def _filename_for(started_at: datetime, tz: tzinfo) -> str:
+    local = started_at.astimezone(tz)
     return f"pulsecode-{local:%Y%m%d-%H%M%S}-log.csv"
 
 
-def _row(seq: int, record: TelemetryRecord) -> list[str]:
-    workspaces = " | ".join(
-        [
-            _text(record.workspaces, "-"),
-            _text(record.conversation_title, "-"),
-            _text(record.conversation_id, "-"),
-        ]
+def _fmt_local_time(value: str, tz: tzinfo) -> str:
+    """把内部 UTC 时间戳转成会话时区；解析失败时原样返回。"""
+    try:
+        return datetime.fromisoformat(value).astimezone(tz).isoformat()
+    except (TypeError, ValueError):
+        return value
+
+
+def _fmt_duration(value: int, participated: bool) -> str:
+    """未参与本次检索的通道留空；不足 1 毫秒用中文表达。"""
+    if not participated:
+        return ""
+    if value < 1:
+        return "小于1毫秒"
+    return str(value)
+
+
+def _overhead_ms(record: TelemetryRecord) -> int:
+    return max(
+        0,
+        record.took_ms - (record.lexical_ms + record.vector_ms + record.graph_ms),
     )
+
+
+def _title_cells(
+    record: TelemetryRecord, titles: dict[str, str]
+) -> tuple[str, str, str]:
+    if record.category == INDEX_MAINTENANCE:
+        return _text(record.workspaces, "-"), "workspace-level", "-"
+    title = titles.get(record.conversation_id) if record.conversation_id else None
+    return (
+        _text(record.workspaces, "-"),
+        _text(title or record.conversation_title, "-"),
+        _text(record.conversation_id, "-"),
+    )
+
+
+def _row(
+    seq: int,
+    record: TelemetryRecord,
+    tz: tzinfo,
+    titles: dict[str, str],
+) -> list[str]:
+    workspaces = " | ".join(_title_cells(record, titles))
     category_trigger = " - ".join(
         [_text(record.category, "-"), _text(record.trigger_id, "-")]
     )
+    mode = (record.mode or "").strip().lower()
+    lexical_participated = mode in {"hybrid", "lexical", "graph"}
+    vector_participated = mode in {"hybrid", "vector"}
+    graph_participated = mode in {"hybrid", "graph"}
     return [
         str(seq),
         workspaces,
         category_trigger,
-        record.started_at,
-        record.finished_at,
+        _fmt_local_time(record.started_at, tz),
+        _fmt_local_time(record.finished_at, tz),
         record.query,
         record.mode,
         _optional(record.top_k),
         _optional(record.path_filter),
-        str(record.took_ms),
-        str(record.lexical_ms),
-        str(record.vector_ms),
-        str(record.graph_ms),
+        _fmt_duration(record.took_ms, True),
+        _fmt_duration(record.lexical_ms, lexical_participated),
+        _fmt_duration(record.vector_ms, vector_participated),
+        _fmt_duration(record.graph_ms, graph_participated),
+        _fmt_duration(_overhead_ms(record), True),
         str(record.stale_retries),
         str(record.hits),
         _format_score(record.top_score),
@@ -212,13 +294,14 @@ def _row(seq: int, record: TelemetryRecord) -> list[str]:
     ]
 
 
-def _render_csv(session: _Session) -> str:
+def _render_csv(session: _Session, titles: dict[str, str] | None = None) -> str:
     """把会话内的记录渲染为 UTF-8(BOM) CSV；额度和转义交给 csv 模块。"""
+    resolved_titles = titles or {}
     buffer = io.StringIO()
     writer = csv.writer(buffer, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
     writer.writerow(CSV_HEADER)
     for seq, record in enumerate(session.records, start=1):
-        writer.writerow(_row(seq, record))
+        writer.writerow(_row(seq, record, session.tz, resolved_titles))
     if session.truncated:
         note = [
             "",
@@ -242,7 +325,12 @@ class RetrievalTelemetry:
     # ------------------------------------------------------------------
     # 状态机
     # ------------------------------------------------------------------
-    def start(self) -> dict[str, Any]:
+    def start(
+        self,
+        *,
+        timezone_name: str | None = None,
+        utc_offset_minutes: int | None = None,
+    ) -> dict[str, Any]:
         """开始记录；已有记录中或未导出的终态会话时抛 ``TelemetryConflict``。"""
         with self._lock:
             self._refresh_expiry_locked()
@@ -250,23 +338,29 @@ class RetrievalTelemetry:
                 raise TelemetryConflict("已有记录中的会话，请先停止记录")
             if self._state in (STATE_STOPPED, STATE_EXPIRED):
                 raise TelemetryConflict("上一段记录尚未导出，请先停止并导出 CSV")
+            tz, tz_label = _resolve_timezone(timezone_name, utc_offset_minutes)
+            started_at = datetime.now(tz=tz)
             session = _Session(
                 session_id=str(uuid.uuid4()),
-                started_at=_now_local(),
+                started_at=started_at,
                 started_monotonic=_monotonic_now(),
                 max_duration_s=MAX_DURATION_SECONDS,
+                tz=tz,
+                tz_label=tz_label,
             )
             self._session = session
             self._state = STATE_RECORDING
             return {
                 "session_id": session.session_id,
-                "started_at": session.started_at.isoformat(),
+                "started_at": started_at.isoformat(),
                 "deadline_at": session.deadline_at.isoformat(),
                 "max_duration_s": session.max_duration_s,
                 "state": STATE_RECORDING,
             }
 
-    def stop(self) -> dict[str, Any]:
+    def stop(
+        self, *, conversation_titles: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         """停止记录并导出 CSV；空闲或尚未开始时抛 ``TelemetryConflict``。"""
         with self._lock:
             if self._session is None or self._state == STATE_IDLE:
@@ -274,16 +368,16 @@ class RetrievalTelemetry:
             self._refresh_expiry_locked()
             session = self._session
             terminal = STATE_EXPIRED if self._state == STATE_EXPIRED else STATE_STOPPED
-            stopped_at = _now_local()
-            csv_text = _render_csv(session)
+            stopped_at = datetime.now(tz=session.tz)
+            csv_text = _render_csv(session, conversation_titles)
             result = {
                 "session_id": session.session_id,
-                "started_at": session.started_at.isoformat(),
+                "started_at": session.started_at.astimezone(session.tz).isoformat(),
                 "stopped_at": stopped_at.isoformat(),
                 "state": terminal,
                 "record_count": len(session.records),
                 "csv": csv_text,
-                "csv_filename": _filename_for(session.started_at),
+                "csv_filename": _filename_for(session.started_at, session.tz),
             }
             self._session = None
             self._state = STATE_IDLE
@@ -305,11 +399,25 @@ class RetrievalTelemetry:
             }
             if session is not None:
                 result["session_id"] = session.session_id
-                result["started_at"] = session.started_at.isoformat()
+                result["started_at"] = session.started_at.astimezone(
+                    session.tz
+                ).isoformat()
                 if self._state == STATE_RECORDING:
                     remaining = session.deadline_monotonic - _monotonic_now()
                     result["remaining_s"] = max(0, int(remaining))
             return result
+
+    def pending_conversation_ids(self) -> set[str]:
+        """返回当前记录会话中出现过的非空会话 id，供停止时回查标题。"""
+        with self._lock:
+            self._refresh_expiry_locked()
+            if self._session is None:
+                return set()
+            return {
+                record.conversation_id
+                for record in self._session.records
+                if record.conversation_id
+            }
 
     def is_recording(self) -> bool:
         """是否正在记录；顺带完成到点判定，调用方用它在展开昂贵采集前短路。"""
