@@ -32,8 +32,10 @@ from openhands.agent_server.index_service import (
     get_index_service,
 )
 from openhands.agent_server.persistence import FileWorkspacesStore, run_store
+from openhands.agent_server.retrieval_debug_router import retrieval_debug_router
 from openhands.sdk.errors import Invalid, NotFound, OperationFailed
 from openhands.sdk.retrieval import IndexStatus, SearchResponse
+from openhands.sdk.retrieval.telemetry import USER_SEARCH
 
 
 logger = logging.getLogger(__name__)
@@ -229,14 +231,14 @@ def _require_query(query: str) -> None:
 
 async def _conversation_workspace(
     conversation_id: UUID, service: ConversationService
-) -> str:
+) -> tuple[str, str | None]:
     conversation = await service.get_conversation(conversation_id)
     if conversation is None:
         raise NotFound(f"Conversation not found: {conversation_id}")
     working_dir = conversation.workspace.working_dir
     if not working_dir:
         raise NotFound(f"Conversation has no workspace: {conversation_id}")
-    return working_dir
+    return working_dir, conversation.title
 
 
 retrieval_router = APIRouter(prefix="/retrieval", tags=["Retrieval"])
@@ -371,7 +373,7 @@ async def conversation_search(
 ) -> SearchResponse | JSONResponse:
     """用会话自己的工作目录做检索，调用方无需传 workspace。"""
     _require_query(payload.query)
-    workspace = await _conversation_workspace(conversation_id, conversations)
+    workspace, title = await _conversation_workspace(conversation_id, conversations)
     return await service.search(
         workspace,
         payload.query,
@@ -379,8 +381,12 @@ async def conversation_search(
         top_k=payload.top_k,
         path_filter=payload.path_filter,
         expand=payload.expand,
+        source=USER_SEARCH,
+        conversation_id=str(conversation_id),
+        conversation_title=title,
     )
 
 
 index_router.include_router(retrieval_router)
 index_router.include_router(conversation_retrieval_router)
+index_router.include_router(retrieval_debug_router)

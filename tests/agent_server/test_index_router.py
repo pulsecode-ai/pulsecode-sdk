@@ -121,6 +121,9 @@ class FakeIndexService:
         path_filter: str | None = None,
         expand: int = 0,
         registered: list[str] | None = None,
+        source: str = "api_search",
+        conversation_id: str | None = None,
+        conversation_title: str | None = None,
     ) -> SearchResponse:
         self.calls.append(("search", {"workspace": workspace, "query": query}))
         return replace(BASE_SEARCH, query=query, mode=mode)
@@ -165,7 +168,10 @@ class FakeConversationService:
     async def get_conversation(self, conversation_id: UUID) -> Any:
         if self.working_dir is None:
             return None
-        return SimpleNamespace(workspace=SimpleNamespace(working_dir=self.working_dir))
+        return SimpleNamespace(
+            workspace=SimpleNamespace(working_dir=self.working_dir),
+            title="fake-conversation",
+        )
 
 
 @pytest.fixture

@@ -84,6 +84,7 @@ from openhands.sdk.retrieval.paths import (
     resolve_project_root,
     write_current_pointer,
 )
+from openhands.sdk.retrieval.telemetry import get_telemetry, now_iso
 from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
     Embedder,
@@ -216,6 +217,24 @@ class SearchResponse:
     took_ms: int
     results: list[SearchHit]
     degraded: str | None
+    # 逐通道耗时（毫秒）；未参与或不可用的通道记 0。
+    lexical_ms: int = 0
+    vector_ms: int = 0
+    graph_ms: int = 0
+    # 因 stale 回源而重新检索的次数。
+    stale_retries: int = 0
+
+
+@dataclass(frozen=True)
+class _SearchOnceOutcome:
+    """一次纯读融合检索的结果与逐通道耗时。"""
+
+    results: list[SearchHit]
+    degraded: str | None
+    stale: list[str]
+    lexical_ms: int
+    vector_ms: int
+    graph_ms: int
 
 
 @dataclass(frozen=True)
@@ -422,6 +441,10 @@ class IndexManager:
     # ------------------------------------------------------------------
     def ensure(self) -> IndexStatus:
         """确保索引可用：首次/版本漂移全量重建，否则轻量快扫后返回状态。"""
+        started_at = now_iso()
+        started = time.perf_counter()
+        status: IndexStatus | None = None
+        error: str | None = None
         with self._guard():
             self._require_open()
             manifest = load_manifest(self._manifest_path)
@@ -437,8 +460,11 @@ class IndexManager:
             except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
                 enumeration = None
                 self._last_error = str(exc)
+                error = self._last_error
                 logger.exception("ensure 失败：root=%s", self._project_root.root)
-            return self._build_status(enumeration)
+            status = self._build_status(enumeration)
+        self._record_index_maintenance(started_at, started, status=status, error=error)
+        return status
 
     def _ensure_index(
         self, manifest: IndexManifest | None, action: RebuildAction
@@ -766,6 +792,10 @@ class IndexManager:
             raise ValueError(f"top_k 必须为正整数：{top_k}")
 
         started = time.perf_counter()
+        lexical_ms = 0
+        vector_ms = 0
+        graph_ms = 0
+        stale_retries = 0
         if not query or not query.strip():
             return SearchResponse(
                 query=query,
@@ -775,14 +805,20 @@ class IndexManager:
                 degraded=None,
             )
 
-        results, degraded, stale = self._search_once(
+        outcome = self._search_once(
             query, mode=mode, top_k=top_k, path_filter=path_filter
         )
+        results = outcome.results
+        degraded = outcome.degraded
+        lexical_ms = outcome.lexical_ms
+        vector_ms = outcome.vector_ms
+        graph_ms = outcome.graph_ms
 
         # 回源发现的 stale 文件：必须退出 _guard() 后再同步增量重建（filelock
         # 不可重入），否则会自锁。整次检索最多重建重搜 1 轮；仍 stale 则清空
         # 可疑片段并降级返回，绝不无限循环。
-        if stale:
+        if outcome.stale:
+            stale = outcome.stale
             try:
                 self.update(changed_paths=stale)
             except Exception as exc:  # noqa: BLE001 - 刷新失败不得中断检索
@@ -796,14 +832,20 @@ class IndexManager:
                     degraded, f"stale: refresh failed ({len(stale)} path(s))"
                 )
             else:
-                results, degraded, still_stale = self._search_once(
+                stale_retries += 1
+                retried = self._search_once(
                     query, mode=mode, top_k=top_k, path_filter=path_filter
                 )
-                if still_stale:
-                    results = _blank_stale_snippets(results, still_stale)
+                results = retried.results
+                degraded = retried.degraded
+                lexical_ms = retried.lexical_ms
+                vector_ms = retried.vector_ms
+                graph_ms = retried.graph_ms
+                if retried.stale:
+                    results = _blank_stale_snippets(results, retried.stale)
                     degraded = _merge_reason(
                         degraded,
-                        f"stale: refresh incomplete ({len(still_stale)} path(s))",
+                        (f"stale: refresh incomplete ({len(retried.stale)} path(s))"),
                     )
 
         return SearchResponse(
@@ -812,6 +854,10 @@ class IndexManager:
             took_ms=_elapsed_ms(started),
             results=results,
             degraded=degraded,
+            lexical_ms=lexical_ms,
+            vector_ms=vector_ms,
+            graph_ms=graph_ms,
+            stale_retries=stale_retries,
         )
 
     def _search_once(
@@ -821,11 +867,12 @@ class IndexManager:
         mode: str,
         top_k: int,
         path_filter: str | None,
-    ) -> tuple[list[SearchHit], str | None, list[str]]:
+    ) -> _SearchOnceOutcome:
         """在 ``_guard()`` 内完成一次纯读检索。
 
         Returns:
-            ``(结果, 降级原因, 需回源重建的 stale 路径)``；stale 路径已去重排序。
+            结果、降级原因、需回源重建的 stale 路径与逐通道耗时；stale
+            路径已去重排序。
         """
         with self._guard():
             self._require_open()
@@ -833,16 +880,23 @@ class IndexManager:
             lexical_hits: dict[str, LexicalHit] = {}
             vector_meta: dict[str, dict[str, object]] = {}
             degraded: str | None = None
+            lexical_ms = 0
+            vector_ms = 0
+            graph_ms = 0
 
             if mode in ("hybrid", "lexical", "graph"):
+                channel_started = time.perf_counter()
                 hits = self._bundle.lexical.search(query, limit=top_k * 2)
+                lexical_ms = _elapsed_ms(channel_started)
                 for hit in hits:
                     lexical_hits[hit.chunk_id] = hit
                 if lexical_hits:
                     rankings["lexical"] = sorted(lexical_hits)
 
             if mode in ("hybrid", "vector"):
+                channel_started = time.perf_counter()
                 vector_hits, reason = self._vector_search(query, top_k)
+                vector_ms = _elapsed_ms(channel_started)
                 if reason is not None:
                     degraded = reason
                 for hit in vector_hits:
@@ -851,7 +905,9 @@ class IndexManager:
                     rankings["vector"] = sorted(vector_meta)
 
             if mode in ("hybrid", "graph"):
+                channel_started = time.perf_counter()
                 graph_ids = self._graph_ranking(lexical_hits)
+                graph_ms = _elapsed_ms(channel_started)
                 if graph_ids:
                     rankings["graph"] = graph_ids
 
@@ -871,7 +927,14 @@ class IndexManager:
             stale = self.stale_paths(results) if results else []
             if results:
                 self._schedule_stale_refresh(results, stale=stale)
-            return results, degraded, stale
+            return _SearchOnceOutcome(
+                results=results,
+                degraded=degraded,
+                stale=stale,
+                lexical_ms=lexical_ms,
+                vector_ms=vector_ms,
+                graph_ms=graph_ms,
+            )
 
     def _vector_search(
         self, query: str, top_k: int
@@ -1196,13 +1259,22 @@ class IndexManager:
             状态快照。构建/切换失败时不抛异常，旧索引保持可用并继续
             ``ready``（首次无索引时除外，此时为 ``absent``）。
         """
+        started_at = now_iso()
+        started = time.perf_counter()
+        status: IndexStatus | None = None
+        error: str | None = None
         with self._guard():
             self._require_open()
             self._begin_build(first=load_manifest(self._manifest_path) is None)
             try:
-                return self._rebuild_locked()
+                status = self._rebuild_locked()
+            except Exception as exc:
+                error = str(exc)
+                raise
             finally:
                 self._end_build()
+        self._record_index_maintenance(started_at, started, status=status, error=error)
+        return status
 
     def _rebuild_locked(self) -> IndexStatus:
         """在调用方持有 ``_guard()`` 时执行重建主体。
@@ -1317,6 +1389,37 @@ class IndexManager:
     # ------------------------------------------------------------------
     # 内部工具
     # ------------------------------------------------------------------
+    def _record_index_maintenance(
+        self,
+        started_at: str,
+        started: float,
+        *,
+        status: IndexStatus | None,
+        error: str | None,
+    ) -> None:
+        """旁路记录一次 ensure/rebuild；任何失败只记日志。"""
+        try:
+            get_telemetry().record_index_maintenance(
+                project_root=str(self._project_root.root),
+                started_at=started_at,
+                finished_at=now_iso(),
+                took_ms=_elapsed_ms(started),
+                state=status.state if status is not None else None,
+                files_indexed=status.files_indexed if status is not None else None,
+                files_total=status.files_total if status is not None else None,
+                channels=status.channels if status is not None else None,
+                embedding_model=(
+                    status.embedding_model if status is not None else None
+                ),
+                error=error or (status.last_error if status is not None else None),
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测不得影响索引主流程
+            logger.warning(
+                "索引维护遥测记录失败（已忽略）：root=%s error=%s",
+                self._project_root.root,
+                exc,
+            )
+
     @property
     def _workdir(self) -> Path:
         return self._project_root.workdir or self._project_root.root
