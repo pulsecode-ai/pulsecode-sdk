@@ -772,7 +772,13 @@ class LocalConversation(BaseConversation):
             return
 
         if event.tool_name == "terminal":
-            self._retrieval_triggers.on_terminal()
+            action_event = self._action_event_for(event.action_id)
+            command = (
+                _command_of(action_event.action)
+                if action_event is not None and action_event.action is not None
+                else None
+            )
+            self._retrieval_triggers.on_terminal(command)
             return
         if event.tool_name != "file_editor":
             return
