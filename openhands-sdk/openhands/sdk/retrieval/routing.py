@@ -36,6 +36,12 @@ _SINGLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./\\:$-]{1,64}$")
 _SINGLE_TOKEN_DELIM_RE = re.compile(r"[_.:/\\-]")
 _WHITESPACE_RE = re.compile(r"\s")
 
+# 装饰器 token（如 ``@app.get``、``@app.post``）。
+_DECORATOR_RE = re.compile(r"@[\w.]+")
+
+# 整条查询是单个驼峰类名；连续大写缩写段（如 ``APIRouter``）也允许。
+_CAMEL_CLASS_RE = re.compile(r"^[A-Z][A-Za-z0-9]*(?:[A-Z][A-Za-z0-9]*)+$")
+
 # 源码声明语句：def/class/import/from/...。
 _CODE_DECL_RE = re.compile(
     r"^(?:def|class|import|from|func|function|const|let|var)\s+\w+",
@@ -64,8 +70,13 @@ _CN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _looks_like_exact_symbol(text: str) -> bool:
-    """高置信精确符号：标识符、声明、常量、路径或引号包裹片段。"""
+    """高置信精确符号：标识符、声明、常量、路径、装饰器或引号包裹片段。"""
+    stripped = text.strip()
     if _QUOTED_RE.search(text):
+        return True
+    if _DECORATOR_RE.search(text):
+        return True
+    if "::" in text:
         return True
     if _IDENTIFIER_RE.search(text):
         return True
@@ -79,7 +90,10 @@ def _looks_like_exact_symbol(text: str) -> bool:
         return True
     if "/" in text or "\\" in text:
         return True
-    stripped = text.strip()
+    # 驼峰类名只在整条查询无空白（单 token）时生效，避免把句子里的
+    # 驼峰词误判为精确符号。
+    if not _WHITESPACE_RE.search(stripped) and _CAMEL_CLASS_RE.fullmatch(stripped):
+        return True
     return bool(
         not _WHITESPACE_RE.search(stripped)
         and _SINGLE_TOKEN_RE.fullmatch(stripped)

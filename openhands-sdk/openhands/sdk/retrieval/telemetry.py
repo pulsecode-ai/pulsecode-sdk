@@ -271,7 +271,9 @@ def _row(
     category_trigger = " - ".join(
         [_text(record.category, "-"), _text(record.trigger_id, "-")]
     )
-    mode = (record.mode or "").strip().lower()
+    # 索引维护不属于任何召回通道，CSV 里用 ``index`` 明确标识。
+    mode_cell = "index" if record.category == INDEX_MAINTENANCE else record.mode
+    mode = (mode_cell or "").strip().lower()
     lexical_participated = mode in {"hybrid", "lexical", "graph"}
     vector_participated = mode in {"hybrid", "vector"}
     graph_participated = mode in {"hybrid", "graph"}
@@ -282,7 +284,7 @@ def _row(
         _fmt_local_time(record.started_at, tz),
         _fmt_local_time(record.finished_at, tz),
         record.query,
-        record.mode,
+        mode_cell,
         _optional(record.top_k),
         _optional(record.path_filter),
         _fmt_duration(record.took_ms, True),

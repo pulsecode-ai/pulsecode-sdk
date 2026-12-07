@@ -17,6 +17,11 @@ from openhands.sdk.retrieval.routing import classify_query
         "`fetch_diff`",
         "class PullRequestReviewRequest",
         "review_pr 的实现位置",
+        "@app.get @app.post",
+        "@app.get",
+        "APIRouter",
+        "PullRequestReviewRequest",
+        "App::run",
     ],
 )
 def test_exact_symbols_route_to_graph(query: str) -> None:
@@ -45,6 +50,7 @@ def test_structural_relations_route_to_graph(query: str) -> None:
         "这个项目怎么启动",
         "how does the review pipeline work",
         "能不能接入 GitHub CI",
+        "GitHub CI",
         "为什么向量检索没有结果",
         "review pull request implementation",
     ],
