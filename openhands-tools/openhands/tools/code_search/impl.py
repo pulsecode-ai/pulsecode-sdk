@@ -173,11 +173,10 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
     def _resolve_mode(action: CodeSearchAction) -> str:
         """返回本次检索实际使用的模式。
 
-        显式传入 ``mode`` 时尊重调用方选择；只有未显式传入时才按查询类型
-        自动路由，避免工具的 schema 默认值 ``"hybrid"`` 覆盖自动判断。
+        工具层强制按查询类型路由：无论模型是否显式传入 ``mode``，一律忽略
+        并由分类器决定通道。REST ``/api/retrieval/search`` 与前端手动检索
+        不经过这里，仍可显式指定模式。
         """
-        if "mode" in action.model_fields_set:
-            return action.mode
         return classify_query(action.query or "")
 
     @staticmethod

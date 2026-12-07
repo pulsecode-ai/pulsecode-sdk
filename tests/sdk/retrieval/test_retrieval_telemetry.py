@@ -190,11 +190,33 @@ def test_category_and_trigger_columns_for_each_source() -> None:
     assert rows[1][12] == ""
     assert rows[2][2] == "index_maintenance - /w"
     assert rows[2][1] == "/w | workspace-level | -"
+    # 索引维护行用 ``index`` 标识模式，不属于任何召回通道。
+    assert rows[2][6] == "index"
+    assert rows[2][10] == ""
+    assert rows[2][11] == ""
+    assert rows[2][12] == ""
     # 索引维护没有召回检索的 query / hits。
     assert rows[2][5] == ""
     assert rows[2][15] == "0"
     assert rows[2][18] == "ready"
     assert rows[2][13] == "7"
+
+
+def test_index_maintenance_mode_cell_is_index_and_layout_unchanged() -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start()
+    telemetry.record_index_maintenance(project_root="/w", took_ms=7)
+
+    rows = _parse_csv(telemetry.stop()["csv"])
+
+    assert rows[0] == CSV_HEADER
+    assert len(CSV_HEADER) == 24
+    assert len(rows[1]) == 24
+    assert rows[1][6] == "index"
+    # index 不属于任何通道，三路耗时仍留空。
+    assert rows[1][10] == ""
+    assert rows[1][11] == ""
+    assert rows[1][12] == ""
 
 
 def test_degraded_reason_is_merged_into_error_column() -> None:

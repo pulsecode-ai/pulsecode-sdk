@@ -160,7 +160,7 @@ def test_search_renders_hits(tmp_path: Path) -> None:
     assert "sources=lexical,vector" in observation.text
     assert "def run():" in observation.text
     assert manager.search_calls == [
-        {"query": "run", "mode": "lexical", "top_k": 5, "path_filter": None}
+        {"query": "run", "mode": "hybrid", "top_k": 5, "path_filter": None}
     ]
 
     # The manager is opened once and cached across calls.
@@ -255,12 +255,19 @@ def test_resolve_mode_auto_routes_when_mode_not_explicit() -> None:
     assert CodeSearchExecutor._resolve_mode(action) == "graph"
 
 
-def test_resolve_mode_keeps_explicit_mode() -> None:
+def test_resolve_mode_ignores_explicit_mode() -> None:
     lexical = CodeSearchAction(action="search", query="review_pr", mode="lexical")
-    hybrid = CodeSearchAction(action="search", query="review_pr", mode="hybrid")
+    hybrid = CodeSearchAction(action="search", query="这个项目怎么启动", mode="hybrid")
+    vector = CodeSearchAction(action="search", query="review_pr", mode="vector")
+    natural_with_lexical = CodeSearchAction(
+        action="search", query="这个项目怎么启动", mode="lexical"
+    )
 
-    assert CodeSearchExecutor._resolve_mode(lexical) == "lexical"
+    # 显式 mode 不再采信：一律按查询类型自动路由。
+    assert CodeSearchExecutor._resolve_mode(lexical) == "graph"
     assert CodeSearchExecutor._resolve_mode(hybrid) == "hybrid"
+    assert CodeSearchExecutor._resolve_mode(vector) == "graph"
+    assert CodeSearchExecutor._resolve_mode(natural_with_lexical) == "hybrid"
 
 
 def test_search_uses_resolved_mode_for_auto_and_explicit_queries(
@@ -276,5 +283,5 @@ def test_search_uses_resolved_mode_for_auto_and_explicit_queries(
     assert [call["mode"] for call in manager.search_calls] == [
         "graph",
         "hybrid",
-        "lexical",
+        "graph",
     ]
