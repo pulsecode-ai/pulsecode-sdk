@@ -63,7 +63,6 @@ CSV_HEADER = [
     "hits",
     "top_score",
     "top_path",
-    "degraded",
     "index_state",
     "files_indexed",
     "files_total",
@@ -251,6 +250,17 @@ def _title_cells(
     )
 
 
+def _error_cell(record: TelemetryRecord) -> str:
+    """把降级原因并入 ``error`` 列，避免单独占列。"""
+    degraded = _text(record.degraded)
+    error = _text(record.error)
+    if degraded and error:
+        return f"degraded: {degraded}; {error}"
+    if degraded:
+        return f"degraded: {degraded}"
+    return error
+
+
 def _row(
     seq: int,
     record: TelemetryRecord,
@@ -284,13 +294,12 @@ def _row(
         str(record.hits),
         _format_score(record.top_score),
         _optional(record.top_path),
-        _optional(record.degraded),
         _optional(record.index_state),
         _optional(record.files_indexed),
         _optional(record.files_total),
         _optional(record.channels),
         _optional(record.embedding_model),
-        _optional(record.error),
+        _error_cell(record),
     ]
 
 

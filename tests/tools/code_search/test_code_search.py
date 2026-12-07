@@ -246,3 +246,35 @@ def test_create_registers_tool_with_working_dir(tmp_path: Path) -> None:
     assert tools[0].executor is not None
     assert str(tmp_path) in tools[0].description
     assert "code_search" in list_registered_tools()
+
+
+def test_resolve_mode_auto_routes_when_mode_not_explicit() -> None:
+    action = CodeSearchAction(action="search", query="review_pr")
+
+    assert "mode" not in action.model_fields_set
+    assert CodeSearchExecutor._resolve_mode(action) == "graph"
+
+
+def test_resolve_mode_keeps_explicit_mode() -> None:
+    lexical = CodeSearchAction(action="search", query="review_pr", mode="lexical")
+    hybrid = CodeSearchAction(action="search", query="review_pr", mode="hybrid")
+
+    assert CodeSearchExecutor._resolve_mode(lexical) == "lexical"
+    assert CodeSearchExecutor._resolve_mode(hybrid) == "hybrid"
+
+
+def test_search_uses_resolved_mode_for_auto_and_explicit_queries(
+    tmp_path: Path,
+) -> None:
+    manager = _FakeManager(hits=[])
+    executor = CodeSearchExecutor(tmp_path, manager_factory=lambda _: manager)
+
+    executor(CodeSearchAction(action="search", query="review_pr"))
+    executor(CodeSearchAction(action="search", query="这个项目怎么启动"))
+    executor(CodeSearchAction(action="search", query="review_pr", mode="lexical"))
+
+    assert [call["mode"] for call in manager.search_calls] == [
+        "graph",
+        "hybrid",
+        "lexical",
+    ]

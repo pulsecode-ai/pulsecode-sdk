@@ -83,9 +83,16 @@ CODE_SEARCH_PROMPT_GUIDANCE = """\
   vector + graph). `code_search` queries it and returns ranked
   `path:start-end` hits in milliseconds, which is orders of magnitude faster
   and more precise than scanning the whole repository.
-* Required loop: `code_search` with mode="lexical" (fastest) -> if there are
-  no useful hits, `code_search` with mode="hybrid" (semantic) -> then
-  `read_file` / `file_editor` to inspect the best hits.
+* `mode` is auto-routed: OMIT it in almost every call. The platform classifies
+  the query and selects the channels for you:
+  - exact symbols / structural relations (callers, references, dependencies,
+    impact) run lexical + graph, which resolves the symbol and follows its
+    dependency edges;
+  - natural-language questions run all three channels
+    (lexical + vector + graph), keeping semantic recall.
+* Only when you already know the exact symbol and need maximum speed, pass
+  `mode="lexical"` explicitly.
+* After a search, use `read_file` / `file_editor` to inspect the best hits.
 * Only AFTER `code_search` returns nothing useful may you fall back to
   `grep` / `glob` / filesystem listing, and only when you need an exact byte
   pattern the index cannot express. Prefer several focused `code_search`

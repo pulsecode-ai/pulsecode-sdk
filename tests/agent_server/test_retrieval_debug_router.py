@@ -110,7 +110,7 @@ def test_stop_backfills_title_and_labels_index_maintenance(
     rows = _parse_csv(stopped.json()["csv"])
     assert rows[1][1] == f"/w | 检索调试会话 | {conversation_id}"
     assert rows[2][1] == "/w | workspace-level | -"
-    assert len(rows[0]) == 25
+    assert len(rows[0]) == 24
 
 
 def test_stop_when_idle_conflicts(client: TestClient) -> None:
