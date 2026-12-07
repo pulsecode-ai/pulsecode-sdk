@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -23,6 +25,15 @@ from openhands.sdk.retrieval.telemetry import (
 def _parse_csv(text: str) -> list[list[str]]:
     assert text.startswith("\ufeff"), "CSV 必须以 UTF-8 BOM 开头"
     return list(csv.reader(io.StringIO(text[1:])))
+
+
+def _start_with_shanghai(telemetry: RetrievalTelemetry) -> dict:
+    """优先用 IANA 时区名；本机缺少 tzdata 时改走偏移回退路径。"""
+    try:
+        ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        return telemetry.start(utc_offset_minutes=-480)
+    return telemetry.start(timezone_name="Asia/Shanghai")
 
 
 def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
@@ -65,6 +76,9 @@ def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
 
     rows = _parse_csv(result["csv"])
     assert rows[0] == CSV_HEADER
+    assert len(CSV_HEADER) == 25
+    assert "overhead_ms" in CSV_HEADER
+    assert CSV_HEADER.index("overhead_ms") == CSV_HEADER.index("graph_ms") + 1
 
     row = rows[1]
     assert row[0] == "1"
@@ -75,11 +89,13 @@ def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
     assert row[10] == "3"
     assert row[11] == "5"
     assert row[12] == "4"
-    assert row[13] == "1"
-    assert row[14] == "2"
-    assert row[15] == "0.5000"
-    assert row[16] == "src/main.py"
-    assert row[21] == "lexical:ok,vector:ok"
+    # took_ms(12) 恰好等于三路之和，overhead 为 0。
+    assert row[13] == "小于1毫秒"
+    assert row[14] == "1"
+    assert row[15] == "2"
+    assert row[16] == "0.5000"
+    assert row[17] == "src/main.py"
+    assert row[22] == "lexical:ok,vector:ok"
 
     # 停止后回到空闲。
     assert telemetry.status()["state"] == STATE_IDLE
@@ -161,11 +177,118 @@ def test_category_and_trigger_columns_for_each_source() -> None:
     rows = _parse_csv(telemetry.stop()["csv"])
 
     assert rows[1][2] == "user_search - conv-9"
+    # 空 mode 下三路通道都不参与，只留 took/overhead。
+    assert rows[1][10] == ""
+    assert rows[1][11] == ""
+    assert rows[1][12] == ""
     assert rows[2][2] == "index_maintenance - /w"
+    assert rows[2][1] == "/w | workspace-level | -"
     # 索引维护没有召回检索的 query / hits。
     assert rows[2][5] == ""
-    assert rows[2][14] == "0"
-    assert rows[2][18] == "ready"
+    assert rows[2][15] == "0"
+    assert rows[2][19] == "ready"
+    assert rows[2][13] == "7"
+
+
+def test_times_render_in_session_timezone() -> None:
+    telemetry = RetrievalTelemetry()
+    started = _start_with_shanghai(telemetry)
+    assert started["started_at"].endswith("+08:00")
+    assert started["deadline_at"].endswith("+08:00")
+
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        started_at="2026-12-07T07:34:48+00:00",
+        finished_at="2026-12-07T07:34:49+00:00",
+    )
+    result = telemetry.stop()
+
+    assert "+08:00" in result["csv"]
+    assert "+00:00" not in result["csv"]
+    row = _parse_csv(result["csv"])[1]
+    assert row[3] == "2026-12-07T15:34:48+08:00"
+    assert row[4] == "2026-12-07T15:34:49+08:00"
+
+
+def test_timezone_falls_back_to_offset_when_iana_unknown() -> None:
+    telemetry = RetrievalTelemetry()
+    started = telemetry.start(timezone_name="Not/AZone", utc_offset_minutes=-480)
+
+    assert started["started_at"].endswith("+08:00")
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        started_at="2026-12-07T07:34:48+00:00",
+    )
+    result = telemetry.stop()
+    assert "+08:00" in result["csv"]
+    assert "+00:00" not in result["csv"]
+
+
+def test_invalid_offset_falls_back_to_server_local_timezone() -> None:
+    telemetry = RetrievalTelemetry()
+    # 超出 timezone() 允许范围（±24h）的偏移不应让 /start 失败。
+    started = telemetry.start(utc_offset_minutes=10_000)
+
+    offset = datetime.fromisoformat(started["started_at"]).utcoffset()
+    assert offset == datetime.now().astimezone().utcoffset()
+
+
+def test_durations_under_one_ms_and_overhead() -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start(utc_offset_minutes=-480)
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        mode="hybrid",
+        took_ms=20,
+        lexical_ms=0,
+        vector_ms=1,
+        graph_ms=0,
+    )
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        mode="lexical",
+        took_ms=0,
+        lexical_ms=0,
+        vector_ms=5,
+        graph_ms=5,
+    )
+    rows = _parse_csv(telemetry.stop()["csv"])
+
+    hybrid = rows[1]
+    assert hybrid[9] == "20"
+    assert hybrid[10] == "小于1毫秒"
+    assert hybrid[11] == "1"
+    assert hybrid[12] == "小于1毫秒"
+    assert hybrid[13] == "19"
+
+    lexical_only = rows[2]
+    assert lexical_only[9] == "小于1毫秒"
+    assert lexical_only[10] == "小于1毫秒"
+    # vector / graph 未参与 lexical 模式，留空而不是伪造 0。
+    assert lexical_only[11] == ""
+    assert lexical_only[12] == ""
+
+
+def test_conversation_titles_backfill_and_index_maintenance_label() -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start()
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        conversation_id="conv-1",
+        conversation_title="旧标题",
+    )
+    telemetry.record_index_maintenance(project_root="/w", took_ms=7)
+
+    assert telemetry.pending_conversation_ids() == {"conv-1"}
+
+    rows = _parse_csv(telemetry.stop(conversation_titles={"conv-1": "新标题"})["csv"])
+    assert rows[1][1] == "/w | 新标题 | conv-1"
+    assert rows[2][1] == "/w | workspace-level | -"
 
 
 def test_csv_escapes_commas_quotes_and_newlines() -> None:
