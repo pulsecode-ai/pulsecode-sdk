@@ -80,8 +80,7 @@ jobs:
                   git config user.email "github-actions[bot]@users.noreply.github.com"
                   git checkout -b "$BRANCH"
                   git add "$DOCKERFILE"
-                  git commit -m "chore(agent-server): update npm to $VERSION" \
-                    -m "Co-authored-by: openhands <openhands@all-hands.dev>"
+                  git commit -m "chore(agent-server): update npm to $VERSION"
                   # Reuse an orphaned branch after a previous PR-creation failure.
                   if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
                       echo "Reusing existing remote branch $BRANCH"
@@ -163,8 +162,7 @@ jobs:
                   git config user.email "github-actions[bot]@users.noreply.github.com"
                   git checkout -b "$BRANCH"
                   git add "$DOCKERFILE"
-                  git commit -m "chore(agent-server): update code-server to $VERSION" \
-                    -m "Co-authored-by: openhands <openhands@all-hands.dev>"
+                  git commit -m "chore(agent-server): update code-server to $VERSION"
                   if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
                       echo "Reusing existing remote branch $BRANCH"
                   else
@@ -268,8 +266,7 @@ jobs:
                   git checkout -B "$BRANCH"
                   git add "$DOCKERFILE"
                   git commit -m "chore(agent-server): update Debian snapshot to $SNAPSHOT" \
-                    -m "Use the newest UTC snapshot that has completed the three-day observation period." \
-                    -m "Co-authored-by: openhands <openhands@all-hands.dev>"
+                    -m "Use the newest UTC snapshot that has completed the three-day observation period."
                   git push --force-with-lease -u origin "$BRANCH"
 
                   BODY=$(cat <<EOF

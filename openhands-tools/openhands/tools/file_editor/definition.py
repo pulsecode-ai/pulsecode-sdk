@@ -158,6 +158,7 @@ Command = Literal[
 
 
 TOOL_DESCRIPTION = """Custom editing tool for viewing, creating and editing files in plain-text format
+* Every command requires an absolute `path` argument. For `create`, provide BOTH `path` (absolute file path) and `file_text` (file content); `path` is required and must never be omitted.
 * State is persistent across command calls and discussions with the user
 * If `path` is a text file, `view` displays the result of applying `cat -n`. If `path` is a directory, `view` lists non-hidden files and directories up to 2 levels deep
 * The `create` command cannot be used if the specified `path` already exists as a file
