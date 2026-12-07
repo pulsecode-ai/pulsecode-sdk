@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from openhands.sdk.logger import get_logger
+from openhands.sdk.retrieval.telemetry import AGENT_TOOL, get_telemetry, now_iso
 from openhands.sdk.tool import ToolExecutor
 from openhands.tools.code_search.definition import (
     CodeSearchAction,
@@ -98,7 +99,11 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
         conversation: LocalConversation | None = None,  # noqa: ARG002
     ) -> CodeSearchObservation:
         started = time.perf_counter()
+        started_at = now_iso()
         hits = 0
+        search_attempted = False
+        search_response: SearchResponse | None = None
+        search_error: str | None = None
         try:
             if self.working_dir is None:
                 return self._error(
@@ -115,14 +120,15 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
             if action.action == "search":
                 if not action.query or not action.query.strip():
                     return self._error("search 需要非空的 query 参数。", action.action)
-                response = self._get_manager().search(
+                search_attempted = True
+                search_response = self._get_manager().search(
                     action.query,
                     mode=action.mode,
                     top_k=action.top_k,
                     path_filter=action.path_filter,
                 )
-                hits = len(response.results)
-                text = self._render_search(response)
+                hits = len(search_response.results)
+                text = self._render_search(search_response)
             elif action.action == "rebuild":
                 status = self._get_manager().rebuild()
                 text = "重建完成。\n" + self._render_status(status)
@@ -135,17 +141,29 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
                 results_count=hits,
             )
         except Exception as e:
+            search_error = str(e)
             logger.warning("code_search %s failed: %s", action.action, e)
             return self._error(
                 f"code_search {action.action} 执行失败：{e}", action.action
             )
         finally:
+            took_ms = int((time.perf_counter() - started) * 1000)
             logger.info(
                 "code_search action=%s took_ms=%d hits=%d",
                 action.action,
-                int((time.perf_counter() - started) * 1000),
+                took_ms,
                 hits,
             )
+            if search_attempted:
+                self._record_agent_search(
+                    action=action,
+                    conversation=conversation,
+                    started_at=started_at,
+                    took_ms=took_ms,
+                    response=search_response,
+                    error=search_error,
+                    hits=hits,
+                )
 
     @staticmethod
     def _error(text: str, action: str) -> CodeSearchObservation:
@@ -154,6 +172,93 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
             is_error=True,
             action=action,
         )
+
+    def _record_agent_search(
+        self,
+        *,
+        action: CodeSearchAction,
+        conversation: LocalConversation | None,
+        started_at: str,
+        took_ms: int,
+        response: SearchResponse | None,
+        error: str | None,
+        hits: int,
+    ) -> None:
+        """旁路记录一次 agent 主动检索；任何失败只记日志。"""
+        try:
+            telemetry = get_telemetry()
+            if not telemetry.is_recording():
+                return
+            conversation_id, conversation_title, trigger_id = (
+                self._conversation_telemetry(conversation)
+            )
+            status = None
+            try:
+                status = self._get_manager().status()
+            except Exception as exc:  # noqa: BLE001 - 遥测不得影响检索主流程
+                logger.warning(
+                    "code_search 遥测获取索引状态失败（已忽略）：error=%s", exc
+                )
+            top = (
+                response.results[0]
+                if response is not None and response.results
+                else None
+            )
+            workspaces = (
+                status.project_root
+                if status is not None
+                else (str(self.working_dir) if self.working_dir is not None else None)
+            )
+            telemetry.record_search(
+                category=AGENT_TOOL,
+                workspaces=workspaces,
+                conversation_id=conversation_id,
+                conversation_title=conversation_title,
+                trigger_id=trigger_id,
+                query=action.query or "",
+                mode=action.mode,
+                top_k=action.top_k,
+                path_filter=action.path_filter,
+                started_at=started_at,
+                finished_at=now_iso(),
+                took_ms=took_ms,
+                lexical_ms=response.lexical_ms if response is not None else 0,
+                vector_ms=response.vector_ms if response is not None else 0,
+                graph_ms=response.graph_ms if response is not None else 0,
+                stale_retries=response.stale_retries if response is not None else 0,
+                hits=len(response.results) if response is not None else hits,
+                top_score=top.score if top is not None else None,
+                top_path=top.path if top is not None else None,
+                degraded=response.degraded if response is not None else None,
+                index_state=status.state if status is not None else None,
+                files_indexed=status.files_indexed if status is not None else None,
+                files_total=status.files_total if status is not None else None,
+                channels=status.channels if status is not None else None,
+                embedding_model=status.embedding_model if status is not None else None,
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测不得影响检索主流程
+            logger.warning("code_search 遥测记录失败（已忽略）：error=%s", exc)
+
+    @staticmethod
+    def _conversation_telemetry(
+        conversation: LocalConversation | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """返回 ``(会话 id, 标题, 触发事件 id)``；不可得时返回 ``None``。"""
+        if conversation is None:
+            return None, None, None
+        conversation_id: str | None = None
+        event_id: str | None = None
+        try:
+            conversation_id = str(conversation.id)
+        except Exception:  # noqa: BLE001 - 遥测不得影响检索主流程
+            conversation_id = None
+        try:
+            leaf = conversation.state.leaf_event_id
+            event_id = str(leaf) if leaf is not None else None
+        except Exception:  # noqa: BLE001 - 遥测不得影响检索主流程
+            event_id = None
+        return conversation_id, None, event_id
 
     @staticmethod
     def _render_search(response: SearchResponse) -> str:

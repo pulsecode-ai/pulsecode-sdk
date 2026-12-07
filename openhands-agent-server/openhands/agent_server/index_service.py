@@ -32,6 +32,7 @@ from openhands.sdk.retrieval import (
     resolve_project_root,
 )
 from openhands.sdk.retrieval.manager import open_shared_manager
+from openhands.sdk.retrieval.telemetry import API_SEARCH, get_telemetry, now_iso
 
 
 if TYPE_CHECKING:
@@ -177,6 +178,9 @@ class IndexService:
         path_filter: str | None = None,
         expand: int = 0,
         registered: Sequence[str] | None = None,
+        source: str = API_SEARCH,
+        conversation_id: str | None = None,
+        conversation_title: str | None = None,
     ) -> SearchResponse:
         return await self._run(
             lambda: self._search(
@@ -187,6 +191,9 @@ class IndexService:
                 path_filter=path_filter,
                 expand=expand,
                 registered=registered,
+                source=source,
+                conversation_id=conversation_id,
+                conversation_title=conversation_title,
             )
         )
 
@@ -272,6 +279,9 @@ class IndexService:
         path_filter: str | None,
         expand: int,
         registered: Sequence[str] | None,
+        source: str = API_SEARCH,
+        conversation_id: str | None = None,
+        conversation_title: str | None = None,
     ) -> SearchResponse:
         root, manager = self._manager_for(workspace, registered)
         with self._lock:
@@ -287,8 +297,9 @@ class IndexService:
                 )
             with self._lock:
                 self._ready_roots.add(root)
+        started_at = now_iso()
         try:
-            return manager.search(
+            response = manager.search(
                 query,
                 mode=mode,
                 top_k=top_k,
@@ -296,7 +307,104 @@ class IndexService:
                 expand=expand,
             )
         except OSError as exc:
+            self._record_search(
+                root,
+                manager,
+                query=query,
+                source=source,
+                top_k=top_k,
+                conversation_id=conversation_id,
+                conversation_title=conversation_title,
+                started_at=started_at,
+                response=None,
+                error=str(exc),
+            )
             raise _io_error(exc) from exc
+        except Exception as exc:
+            self._record_search(
+                root,
+                manager,
+                query=query,
+                source=source,
+                top_k=top_k,
+                conversation_id=conversation_id,
+                conversation_title=conversation_title,
+                started_at=started_at,
+                response=None,
+                error=str(exc),
+            )
+            raise
+        self._record_search(
+            root,
+            manager,
+            query=query,
+            source=source,
+            top_k=top_k,
+            conversation_id=conversation_id,
+            conversation_title=conversation_title,
+            started_at=started_at,
+            response=response,
+            error=None,
+        )
+        return response
+
+    def _record_search(
+        self,
+        root: str,
+        manager: IndexManager,
+        *,
+        query: str,
+        source: str,
+        top_k: int,
+        conversation_id: str | None,
+        conversation_title: str | None,
+        started_at: str,
+        response: SearchResponse | None,
+        error: str | None,
+    ) -> None:
+        """旁路记录一次 REST 检索；任何失败只记日志。"""
+        try:
+            telemetry = get_telemetry()
+            if not telemetry.is_recording():
+                return
+            status: IndexStatus | None = None
+            try:
+                status = manager.status()
+            except Exception as exc:  # noqa: BLE001 - 遥测不得影响检索主流程
+                logger.warning(
+                    "检索遥测获取索引状态失败（已忽略）：root=%s error=%s", root, exc
+                )
+            results = response.results if response is not None else []
+            top = results[0] if results else None
+            telemetry.record_search(
+                category=source,
+                workspaces=root,
+                conversation_id=conversation_id,
+                conversation_title=conversation_title,
+                trigger_id=conversation_id,
+                query=response.query if response is not None else query,
+                mode=response.mode if response is not None else "",
+                top_k=top_k,
+                started_at=started_at,
+                finished_at=now_iso(),
+                took_ms=response.took_ms if response is not None else 0,
+                lexical_ms=response.lexical_ms if response is not None else 0,
+                vector_ms=response.vector_ms if response is not None else 0,
+                graph_ms=response.graph_ms if response is not None else 0,
+                stale_retries=response.stale_retries if response is not None else 0,
+                hits=len(results),
+                top_score=top.score if top is not None else None,
+                top_path=top.path if top is not None else None,
+                degraded=response.degraded if response is not None else None,
+                index_state=status.state if status is not None else None,
+                files_indexed=status.files_indexed if status is not None else None,
+                files_total=status.files_total if status is not None else None,
+                channels=status.channels if status is not None else None,
+                embedding_model=status.embedding_model if status is not None else None,
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测不得影响检索主流程
+            logger.warning("检索遥测记录失败（已忽略）：root=%s error=%s", root, exc)
 
     def _submit_rebuild(
         self,
