@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from openhands.sdk.logger import get_logger
+from openhands.sdk.retrieval.routing import classify_query
 from openhands.sdk.retrieval.telemetry import AGENT_TOOL, get_telemetry, now_iso
 from openhands.sdk.tool import ToolExecutor
 from openhands.tools.code_search.definition import (
@@ -104,6 +105,7 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
         search_attempted = False
         search_response: SearchResponse | None = None
         search_error: str | None = None
+        resolved_mode: str | None = None
         try:
             if self.working_dir is None:
                 return self._error(
@@ -121,9 +123,10 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
                 if not action.query or not action.query.strip():
                     return self._error("search 需要非空的 query 参数。", action.action)
                 search_attempted = True
+                resolved_mode = self._resolve_mode(action)
                 search_response = self._get_manager().search(
                     action.query,
-                    mode=action.mode,
+                    mode=resolved_mode,
                     top_k=action.top_k,
                     path_filter=action.path_filter,
                 )
@@ -161,9 +164,21 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
                     started_at=started_at,
                     took_ms=took_ms,
                     response=search_response,
+                    mode=resolved_mode or action.mode,
                     error=search_error,
                     hits=hits,
                 )
+
+    @staticmethod
+    def _resolve_mode(action: CodeSearchAction) -> str:
+        """返回本次检索实际使用的模式。
+
+        显式传入 ``mode`` 时尊重调用方选择；只有未显式传入时才按查询类型
+        自动路由，避免工具的 schema 默认值 ``"hybrid"`` 覆盖自动判断。
+        """
+        if "mode" in action.model_fields_set:
+            return action.mode
+        return classify_query(action.query or "")
 
     @staticmethod
     def _error(text: str, action: str) -> CodeSearchObservation:
@@ -181,6 +196,7 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
         started_at: str,
         took_ms: int,
         response: SearchResponse | None,
+        mode: str,
         error: str | None,
         hits: int,
     ) -> None:
@@ -216,7 +232,7 @@ class CodeSearchExecutor(ToolExecutor[CodeSearchAction, CodeSearchObservation]):
                 conversation_title=conversation_title,
                 trigger_id=trigger_id,
                 query=action.query or "",
-                mode=action.mode,
+                mode=mode,
                 top_k=action.top_k,
                 path_filter=action.path_filter,
                 started_at=started_at,

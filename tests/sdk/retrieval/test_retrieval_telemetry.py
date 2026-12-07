@@ -76,9 +76,16 @@ def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
 
     rows = _parse_csv(result["csv"])
     assert rows[0] == CSV_HEADER
-    assert len(CSV_HEADER) == 25
+    assert len(CSV_HEADER) == 24
+    assert "degraded" not in CSV_HEADER
     assert "overhead_ms" in CSV_HEADER
     assert CSV_HEADER.index("overhead_ms") == CSV_HEADER.index("graph_ms") + 1
+    assert CSV_HEADER.index("index_state") == 18
+    assert CSV_HEADER.index("files_indexed") == 19
+    assert CSV_HEADER.index("files_total") == 20
+    assert CSV_HEADER.index("channels") == 21
+    assert CSV_HEADER.index("embedding_model") == 22
+    assert CSV_HEADER.index("error") == 23
 
     row = rows[1]
     assert row[0] == "1"
@@ -95,7 +102,7 @@ def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
     assert row[15] == "2"
     assert row[16] == "0.5000"
     assert row[17] == "src/main.py"
-    assert row[22] == "lexical:ok,vector:ok"
+    assert row[21] == "lexical:ok,vector:ok"
 
     # 停止后回到空闲。
     assert telemetry.status()["state"] == STATE_IDLE
@@ -186,8 +193,28 @@ def test_category_and_trigger_columns_for_each_source() -> None:
     # 索引维护没有召回检索的 query / hits。
     assert rows[2][5] == ""
     assert rows[2][15] == "0"
-    assert rows[2][19] == "ready"
+    assert rows[2][18] == "ready"
     assert rows[2][13] == "7"
+
+
+def test_degraded_reason_is_merged_into_error_column() -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start()
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        degraded="vector: embedder unavailable",
+    )
+    telemetry.record_search(
+        category="agent_tool",
+        workspaces="/w",
+        degraded="vector: embedder unavailable",
+        error="boom",
+    )
+    rows = _parse_csv(telemetry.stop()["csv"])
+
+    assert rows[1][23] == "degraded: vector: embedder unavailable"
+    assert rows[2][23] == "degraded: vector: embedder unavailable; boom"
 
 
 def test_times_render_in_session_timezone() -> None:
