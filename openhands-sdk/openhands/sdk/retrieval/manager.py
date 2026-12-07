@@ -20,6 +20,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -98,6 +99,38 @@ from openhands.sdk.retrieval.vector import (
 
 
 logger = logging.getLogger(__name__)
+
+_COMMAND_WRITE_RE = re.compile(
+    r"pytest|python\s+-m|npm\s|uv\s|pip\s|build|make\s|mv\s|cp\s|rm\s|del\s|"
+    r"remove-item|mkdir|sed\s+-i|set-content|out-file|new-item|touch|apply|patch|"
+    r"\bcheckout\b|\bpull\b|\breset\b|format",
+    re.IGNORECASE,
+)
+_COMMAND_READ_RE = re.compile(
+    r"get-childitem|get-content|select-string|\bls\b|\bcat\b|\bgrep\b|\brg\b|"
+    r"\bfind\b|\bdir\b|\btype\b|git\s+(?:--?[\w-]+\s+)*(status|log|diff|show)|"
+    r"write-output|select-object|\bpwd\b|\becho\b",
+    re.IGNORECASE,
+)
+
+
+def _command_class(command: str | None) -> str:
+    """Classify a terminal command for observability only; never gates triggers."""
+    if not command:
+        return "unknown"
+    if _COMMAND_WRITE_RE.search(command):
+        return "write"
+    if _COMMAND_READ_RE.search(command):
+        return "read"
+    return "other"
+
+
+def _command_excerpt(command: str | None, limit: int = 120) -> str:
+    """One-line, bounded command excerpt for log lines."""
+    if not command:
+        return ""
+    return " ".join(command.split())[:limit]
+
 
 LOCK_TIMEOUT_SECONDS = 30.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
@@ -464,6 +497,15 @@ class IndexManager:
                 logger.exception("ensure 失败：root=%s", self._project_root.root)
             status = self._build_status(enumeration)
         self._record_index_maintenance(started_at, started, status=status, error=error)
+        logger.info(
+            "[index-maintain] source=ensure updated=%s action=%s error=%s "
+            "took_ms=%d root=%s",
+            enumeration is not None,
+            action,
+            error,
+            _elapsed_ms(started),
+            self._project_root.root,
+        )
         return status
 
     def _ensure_index(
@@ -521,6 +563,18 @@ class IndexManager:
                     self._bundle, changed_paths, base_dir=self._active_dir
                 )
                 self._last_error = None
+                logger.info(
+                    "[index-maintain] source=update paths=%s added=%d modified=%d "
+                    "deleted=%d touched=%d skipped=%d took_ms=%d root=%s",
+                    len(changed_paths) if changed_paths is not None else "all",
+                    result.added,
+                    result.modified,
+                    result.deleted,
+                    result.touched,
+                    result.skipped,
+                    result.took_ms,
+                    self._project_root.root,
+                )
                 return result
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
@@ -1274,6 +1328,11 @@ class IndexManager:
             finally:
                 self._end_build()
         self._record_index_maintenance(started_at, started, status=status, error=error)
+        logger.info(
+            "[index-maintain] source=rebuild took_ms=%d root=%s",
+            _elapsed_ms(started),
+            self._project_root.root,
+        )
         return status
 
     def _rebuild_locked(self) -> IndexStatus:
@@ -1708,9 +1767,10 @@ class RetrievalTriggerController:
         """文件写类工具完成后，对本次变更路径做定向更新。"""
         if not relpath:
             return
+        logger.info("[index-trigger] source=file_editor path=%s", relpath)
         self._submit(self._update_paths, [relpath])
 
-    def on_terminal(self) -> None:
+    def on_terminal(self, command: str | None = None) -> None:
         """终端命令完成后触发去抖快扫，合并窗口内的连续命令。"""
         with self._lock:
             if not self._enabled or self._closed.is_set():
@@ -1720,6 +1780,11 @@ class RetrievalTriggerController:
             timer = threading.Timer(self._terminal_debounce, self._terminal_fire)
             timer.daemon = True
             self._debounce_timer = timer
+        logger.info(
+            "[index-trigger] source=terminal class=%s command=%s",
+            _command_class(command),
+            _command_excerpt(command),
+        )
         timer.start()
 
     def close(self) -> None:
