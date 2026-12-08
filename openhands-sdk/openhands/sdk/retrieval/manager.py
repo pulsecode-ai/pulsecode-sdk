@@ -283,6 +283,27 @@ class UpdateResult:
     affected: list[str]
 
 
+def _has_index_content_changes(result: UpdateResult | None) -> bool:
+    """True when added/modified/deleted changed index content (touched excluded)."""
+    if result is None:
+        return False
+    return (result.added + result.modified + result.deleted) > 0
+
+
+def _should_record_index_maintenance(
+    *,
+    error: str | None,
+    rebuilt: bool,
+    result: UpdateResult | None,
+) -> bool:
+    """Record only real work: errors, rebuilds, or actual content changes."""
+    if error is not None:
+        return True
+    if rebuilt:
+        return True
+    return _has_index_content_changes(result)
+
+
 @dataclass
 class _Bundle:
     """一组指向同一索引目录的通道实例。"""
@@ -478,6 +499,9 @@ class IndexManager:
         started = time.perf_counter()
         status: IndexStatus | None = None
         error: str | None = None
+        result: UpdateResult | None = None
+        rebuilt = False
+        enumeration: EnumerationResult | None = None
         with self._guard():
             self._require_open()
             manifest = load_manifest(self._manifest_path)
@@ -488,7 +512,7 @@ class IndexManager:
                 embedding_dim=self._embedding_dim_name(),
             )
             try:
-                enumeration = self._ensure_index(manifest, action)
+                result, enumeration, rebuilt = self._ensure_index(manifest, action)
                 self._last_error = None
             except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
                 enumeration = None
@@ -496,12 +520,25 @@ class IndexManager:
                 error = self._last_error
                 logger.exception("ensure 失败：root=%s", self._project_root.root)
             status = self._build_status(enumeration)
-        self._record_index_maintenance(started_at, started, status=status, error=error)
+        recorded = _should_record_index_maintenance(
+            error=error, rebuilt=rebuilt, result=result
+        )
+        if recorded:
+            self._record_index_maintenance(
+                started_at, started, status=status, error=error
+            )
         logger.info(
-            "[index-maintain] source=ensure updated=%s action=%s error=%s "
+            "[index-maintain] source=ensure recorded=%s changed=%s added=%d "
+            "modified=%d deleted=%d touched=%d skipped=%d rebuilt=%s error=%s "
             "took_ms=%d root=%s",
-            enumeration is not None,
-            action,
+            recorded,
+            _has_index_content_changes(result),
+            result.added if result is not None else 0,
+            result.modified if result is not None else 0,
+            result.deleted if result is not None else 0,
+            result.touched if result is not None else 0,
+            result.skipped if result is not None else 0,
+            rebuilt,
             error,
             _elapsed_ms(started),
             self._project_root.root,
@@ -510,18 +547,18 @@ class IndexManager:
 
     def _ensure_index(
         self, manifest: IndexManifest | None, action: RebuildAction
-    ) -> EnumerationResult | None:
-        """执行 ensure 决定的动作，返回本次全量枚举（若有）。"""
+    ) -> tuple[UpdateResult | None, EnumerationResult | None, bool]:
+        """执行 ensure 决定的动作，返回更新统计、全量枚举与是否重建。"""
         if action is RebuildAction.FULL or action is RebuildAction.VECTOR_ONLY:
             # 没有清单时的全量重建才是真正的「首次建索引」；版本漂移全量
             # 重建仍算修复既有索引，不向 T34 前端暴露首次初始化。
             self._begin_build(first=manifest is None)
             try:
                 self._reset_indexes()
-                _, enumeration = self._run_update(
+                result, enumeration = self._run_update(
                     self._bundle, None, base_dir=self._active_dir
                 )
-                return enumeration
+                return result, enumeration, True
             finally:
                 self._end_build()
         if self._backend_lost_data(manifest):
@@ -533,22 +570,22 @@ class IndexManager:
             self._begin_build(first=False)
             try:
                 self._reset_indexes()
-                _, enumeration = self._run_update(
+                result, enumeration = self._run_update(
                     self._bundle, None, base_dir=self._active_dir
                 )
-                return enumeration
+                return result, enumeration, True
             finally:
                 self._end_build()
         if self._probe_changes():
             self._begin_build(first=False)
             try:
-                _, enumeration = self._run_update(
+                result, enumeration = self._run_update(
                     self._bundle, None, base_dir=self._active_dir
                 )
-                return enumeration
+                return result, enumeration, False
             finally:
                 self._end_build()
-        return None
+        return None, None, False
 
     def update(self, changed_paths: Sequence[str] | None = None) -> UpdateResult:
         """按增量方式更新索引。
@@ -556,30 +593,42 @@ class IndexManager:
         Args:
             changed_paths: 指定相对路径时只处理这些文件；``None`` 表示全量快扫。
         """
+        started_at = now_iso()
+        started = time.perf_counter()
+        enumeration: EnumerationResult | None = None
         with self._guard():
             self._require_open()
             try:
-                result, _ = self._run_update(
+                result, enumeration = self._run_update(
                     self._bundle, changed_paths, base_dir=self._active_dir
                 )
                 self._last_error = None
-                logger.info(
-                    "[index-maintain] source=update paths=%s added=%d modified=%d "
-                    "deleted=%d touched=%d skipped=%d took_ms=%d root=%s",
-                    len(changed_paths) if changed_paths is not None else "all",
-                    result.added,
-                    result.modified,
-                    result.deleted,
-                    result.touched,
-                    result.skipped,
-                    result.took_ms,
-                    self._project_root.root,
-                )
-                return result
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 logger.exception("update 失败：root=%s", self._project_root.root)
                 raise
+        recorded = _has_index_content_changes(result)
+        if recorded:
+            status = (
+                self._build_status(enumeration) if enumeration is not None else None
+            )
+            self._record_index_maintenance(
+                started_at, started, status=status, error=None
+            )
+        logger.info(
+            "[index-maintain] source=update recorded=%s paths=%s added=%d "
+            "modified=%d deleted=%d touched=%d skipped=%d took_ms=%d root=%s",
+            recorded,
+            len(changed_paths) if changed_paths is not None else "all",
+            result.added,
+            result.modified,
+            result.deleted,
+            result.touched,
+            result.skipped,
+            result.took_ms,
+            self._project_root.root,
+        )
+        return result
 
     def _run_update(
         self,
