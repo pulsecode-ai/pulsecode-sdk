@@ -95,6 +95,16 @@ def test_an_acp_agent_never_gets_the_browser():
     assert launched.agent.tools == []
 
 
+def test_disabled_tools_are_dropped_after_runtime_resolution():
+    launched = finalize(
+        _settings(),
+        LaunchRuntime(browser_available=False),
+        disabled_tools=("code_search",),
+    )
+
+    assert _tool_names(launched) == ["terminal", "file_editor", "task_tracker"]
+
+
 def test_provenance_passes_through_and_a_raw_agent_has_none():
     profile = LaunchedAgentProfile(agent_profile_id=uuid4(), revision=2)
     resolved = ResolvedLaunch(settings=_settings().settings, profile=profile)

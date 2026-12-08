@@ -12,10 +12,12 @@ from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_settings_store
 from openhands.agent_server.experimental_features import (
+    CODE_INDEX,
     RUNTIME_EXPERIMENTAL_FEATURES_ENV,
     ExperimentalFeatureDefinition,
     experimental_feature_tools,
     host_experimental_features,
+    is_enabled,
 )
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
@@ -165,7 +167,7 @@ def test_settings_saved_before_experimental_features_load_with_none_on():
 
 
 @pytest.mark.asyncio
-async def test_every_feature_is_listed_and_off(client):
+async def test_every_feature_is_listed_with_definition_defaults(client):
     response = await client.get("/api/settings/experimental")
 
     assert [(f["key"], f["enabled"]) for f in response.json()] == [
@@ -175,6 +177,8 @@ async def test_every_feature_is_listed_and_off(client):
         ("message_edits", False),
         ("factories", False),
         ("projects", False),
+        # code_index ships on; an unsaved switch follows the definition default.
+        ("code_index", True),
     ]
 
 
@@ -338,3 +342,17 @@ def test_a_flag_check_reads_the_settings_file_only_when_it_changed(tmp_path):
     # Callers get a copy: changing it does not change the cache.
     store.experimental_features()["projects"] = True
     assert store.experimental_features() == {"projects": False}
+
+
+def test_code_index_is_enabled_by_default() -> None:
+    """未持久化的开关跟随定义默认值；显式关闭后按持久化的值。"""
+    assert is_enabled({}, CODE_INDEX.key) is True
+    assert is_enabled({CODE_INDEX.key: True}, CODE_INDEX.key) is True
+    assert is_enabled({CODE_INDEX.key: False}, CODE_INDEX.key) is False
+
+
+def test_code_index_definition_is_appended_last_and_defaults_on() -> None:
+    assert experimental_features.EXPERIMENTAL_FEATURES[-1] is CODE_INDEX
+    assert CODE_INDEX.key == "code_index"
+    assert CODE_INDEX.label == "启用代码索引"
+    assert CODE_INDEX.default_enabled is True

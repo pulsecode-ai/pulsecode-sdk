@@ -4,6 +4,7 @@ import contextlib
 import copy
 import json
 import threading
+import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -119,6 +120,7 @@ from openhands.sdk.plugin import (
 )
 from openhands.sdk.plugin.strict_fetch import expand_plugin_source
 from openhands.sdk.retrieval.manager import RetrievalTriggerController
+from openhands.sdk.retrieval.telemetry import get_telemetry
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
@@ -177,6 +179,25 @@ def _command_of(value: Action | Observation) -> str | None:
     if "command" not in type(value).model_fields:
         return None
     return cast(_CommandCarrier, value).command
+
+
+def _observation_size(observation: Observation) -> int:
+    """Text length of a tool observation, for the telemetry ``result_size``."""
+    return sum(
+        len(part.text) for part in observation.content if isinstance(part, TextContent)
+    )
+
+
+def _action_summary(action: Action | None, limit: int = 200) -> str:
+    """Compact, loggable summary of a tool action's arguments."""
+    if action is None:
+        return ""
+    try:
+        payload = action.model_dump(exclude_none=True)
+        summary = json.dumps(payload, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001 - 摘要只是遥测字段，失败不得影响工具
+        summary = type(action).__name__
+    return summary[:limit]
 
 
 ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
@@ -347,6 +368,7 @@ class LocalConversation(BaseConversation):
         mcp_startup_budget: float | None = None,
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
+        code_index_enabled: bool | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -421,6 +443,10 @@ class LocalConversation(BaseConversation):
                 servers are merged into it and no ``${VAR}`` is expanded again.
             profile_store_dir: Optional directory containing saved LLM profiles.
                 Defaults to ``~/.openhands/profiles``.
+            code_index_enabled: Whether index triggers run for this conversation.
+                ``None`` follows the process default; the agent server passes the
+                switch snapshotted at creation so toggling it later only affects
+                new conversations.
         """
         super().__init__()  # Initialize with span tracking
         # Mark cleanup as initiated as early as possible to avoid races or partially
@@ -509,7 +535,9 @@ class LocalConversation(BaseConversation):
         ws_path = Path(self.workspace.working_dir)
         if not ws_path.exists():
             ws_path.mkdir(parents=True, exist_ok=True)
-        self._retrieval_triggers = RetrievalTriggerController(ws_path)
+        self._retrieval_triggers = RetrievalTriggerController(
+            ws_path, enabled=code_index_enabled
+        )
         self._state = ConversationState.create(
             id=desired_id,
             agent=agent,
@@ -4074,7 +4102,64 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        started = time.perf_counter()
+        observation: Observation | None = None
+        status = "ok"
+        try:
+            observation = tool(action, self)
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            self.record_tool_execution_span(
+                tool_name,
+                started,
+                action=action,
+                observation=observation,
+                status=status,
+            )
+        return observation
+
+    def record_tool_execution_span(
+        self,
+        tool_name: str,
+        started: float,
+        *,
+        action: Action | None,
+        observation: Observation | None,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        """Record one tool execution span into the shared telemetry buffer.
+
+        Both this class's :meth:`execute_tool` and the agent loop's
+        ``_execute_action_event`` funnel here so a tool call produces a ``tool``
+        row whether or not it ran through the agent loop. Recording failures are
+        swallowed: telemetry is a read-only side channel.
+        """
+        try:
+            telemetry = get_telemetry()
+            if not telemetry.is_recording():
+                return
+            result_size = (
+                _observation_size(observation) if observation is not None else None
+            )
+            if status == "ok" and not result_size:
+                status = "empty"
+            telemetry.record_tool(
+                tool=tool_name,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                target=_action_summary(action),
+                result_size=result_size,
+                status=status,
+                workspaces=str(self.workspace.working_dir),
+                conversation_id=str(self._state.id),
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测不得影响工具主流程
+            logger.warning(
+                "工具执行遥测记录失败（已忽略）：tool=%s error=%s", tool_name, exc
+            )
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

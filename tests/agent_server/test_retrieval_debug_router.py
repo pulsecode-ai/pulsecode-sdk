@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.retrieval_debug_router import retrieval_debug_router
-from openhands.sdk.retrieval.telemetry import get_telemetry
+from openhands.sdk.retrieval.telemetry import CSV_HEADER, get_telemetry
 
 
 class FakeConversationService:
@@ -69,8 +69,8 @@ def test_start_status_stop_roundtrip(client: TestClient) -> None:
     assert result["record_count"] == 1
     assert result["csv_filename"].endswith("-log.csv")
     rows = _parse_csv(result["csv"])
-    assert rows[0][0] == "seq"
-    assert rows[1][5] == "boost"
+    assert rows[0] == CSV_HEADER
+    assert rows[1][11] == "boost"
 
     # 停止后回到空闲，状态端点如实返回。
     assert client.get("/api/retrieval/debug/status").json()["state"] == "idle"
@@ -110,7 +110,7 @@ def test_stop_backfills_title_and_labels_index_maintenance(
     rows = _parse_csv(stopped.json()["csv"])
     assert rows[1][1] == f"/w | 检索调试会话 | {conversation_id}"
     assert rows[2][1] == "/w | workspace-level | -"
-    assert len(rows[0]) == 24
+    assert len(rows[0]) == len(CSV_HEADER)
 
 
 def test_stop_when_idle_conflicts(client: TestClient) -> None:

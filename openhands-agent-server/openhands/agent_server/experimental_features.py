@@ -40,6 +40,9 @@ class ExperimentalFeatureDefinition:
     key: str
     label: str
     description: str
+    # Whether the feature is on before the user has saved a switch for it. Most
+    # features start off; a few ship on so the user opts out instead of in.
+    default_enabled: bool = False
 
 
 class ExperimentalFeature(BaseModel):
@@ -119,6 +122,16 @@ PROJECTS = ExperimentalFeatureDefinition(
     ),
 )
 
+CODE_INDEX = ExperimentalFeatureDefinition(
+    key="code_index",
+    label="启用代码索引",
+    description=(
+        "启用向量、关键词和图检索，提高模型检索思考速度，同时增加项目占用内存，"
+        "首次添加工作区时会等待索引全量构建完成才能开启对话。"
+    ),
+    default_enabled=True,
+)
+
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     CONVERSATION_REACTIONS,
     ASK_USER,
@@ -126,6 +139,7 @@ EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     MESSAGE_EDITS,
     FACTORIES,
     PROJECTS,
+    CODE_INDEX,
 ]
 
 
@@ -134,7 +148,15 @@ def find_experimental_feature(key: str) -> ExperimentalFeatureDefinition | None:
 
 
 def is_enabled(features: Mapping[str, bool], key: str) -> bool:
-    return features.get(key, False)
+    """Whether ``key`` is on, falling back to the definition's default.
+
+    A key the user never saved follows its definition's ``default_enabled``;
+    unknown keys stay off.
+    """
+    if key in features:
+        return bool(features[key])
+    definition = find_experimental_feature(key)
+    return definition.default_enabled if definition is not None else False
 
 
 def experimental_feature_flags(

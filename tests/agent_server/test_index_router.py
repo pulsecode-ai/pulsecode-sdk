@@ -15,6 +15,7 @@ from starlette.testclient import TestClient
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.dependencies import (
     get_conversation_service,
+    get_settings_store,
     get_workspaces_store,
 )
 from openhands.agent_server.index_router import index_router
@@ -161,6 +162,16 @@ class FakeWorkspacesStore:
         return None
 
 
+class FakeSettingsStore:
+    """只暴露 gate 需要的 ``experimental_features`` 开关读取。"""
+
+    def __init__(self, features: dict[str, bool] | None = None) -> None:
+        self._features = dict(features or {})
+
+    def experimental_features(self) -> dict[str, bool]:
+        return dict(self._features)
+
+
 class FakeConversationService:
     def __init__(self, working_dir: str | None) -> None:
         self.working_dir = working_dir
@@ -191,6 +202,8 @@ def service() -> FakeIndexService:
 def client(app: FastAPI, service: FakeIndexService) -> Iterator[TestClient]:
     app.dependency_overrides[get_index_service] = lambda: service
     app.dependency_overrides[get_workspaces_store] = FakeWorkspacesStore
+    # 默认开关为空字典：code_index 跟随定义默认（开启），既有用例不受影响。
+    app.dependency_overrides[get_settings_store] = lambda: FakeSettingsStore()
     app.dependency_overrides[get_conversation_service] = lambda: (
         FakeConversationService(None)
     )
@@ -404,3 +417,33 @@ def test_conversation_search_alias_uses_workspace_and_404(
     )
     assert missing.status_code == 404
     assert service.calls == [("search", {"workspace": str(tmp_path), "query": "main"})]
+
+
+def test_index_endpoints_404_when_code_index_disabled_but_debug_ok(
+    app: FastAPI,
+    client: TestClient,
+    service: FakeIndexService,
+    tmp_path: Any,
+) -> None:
+    app.dependency_overrides[get_settings_store] = lambda: FakeSettingsStore(
+        {"code_index": False}
+    )
+
+    status = client.get(
+        "/api/retrieval/index/status", params={"workspace": str(tmp_path)}
+    )
+    assert status.status_code == 404
+    assert status.json()["detail"]["code"] == "CODE_INDEX_DISABLED"
+
+    search = client.post(
+        "/api/retrieval/search",
+        json={"workspace": str(tmp_path), "query": "main"},
+    )
+    assert search.status_code == 404
+
+    # 门禁只覆盖索引/检索端点；调试端点仍可用以便导出 CSV。
+    debug = client.get("/api/retrieval/debug/status")
+    assert debug.status_code == 200
+
+    # 关闭后不落到索引服务。
+    assert service.calls == []
