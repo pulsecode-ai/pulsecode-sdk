@@ -126,8 +126,8 @@ CODE_INDEX = ExperimentalFeatureDefinition(
     key="code_index",
     label="启用代码索引",
     description=(
-        "启用向量、关键词和图检索，提高模型检索思考速度，同时增加项目占用内存，"
-        "首次添加工作区时会等待索引全量构建完成才能开启对话。"
+        "启用向量、关键词和图检索，提高模型检索思考速度，同时增加项目占用内存；"
+        "首次添加工作区时会在后台自动构建索引，构建期间不阻塞开启对话，首次检索可能稍慢。"
     ),
     default_enabled=True,
 )
