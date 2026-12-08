@@ -21,6 +21,9 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
@@ -47,8 +50,9 @@ INDEX_MAINTENANCE = "index_maintenance"
 # is on. Retrieval-specific categories stay only when code indexing runs.
 THINKING = "thinking"
 TOOL = "tool"
+SUMMARY = "summary"
 
-_PUBLIC_SPAN_CATEGORIES: frozenset[str] = frozenset({THINKING, TOOL})
+_PUBLIC_SPAN_CATEGORIES: frozenset[str] = frozenset({THINKING, TOOL, SUMMARY})
 
 # Three leading columns, then common columns shared by every row, then columns
 # that only a retrieval / index-maintenance row fills. The layout is fixed so a
@@ -62,6 +66,7 @@ CSV_HEADER = [
     "duration_ms",
     "step_index",
     "tool",
+    "kind",
     "target",
     "status",
     "result_size",
@@ -88,6 +93,28 @@ CSV_HEADER = [
 # Count of the retrieval-only columns after the common block.
 _RETRIEVAL_COLUMNS = 18
 
+_THINKING_CONTEXT: ContextVar[tuple[str | None, str | None, int | None] | None] = (
+    ContextVar("retrieval_thinking_context", default=None)
+)
+
+
+@contextmanager
+def thinking_context(
+    conversation_id: str | None,
+    workspace: str | None,
+    step_index: int | None,
+) -> Iterator[None]:
+    """Expose the current conversation to LLM call-sites for thinking spans."""
+    token: Token = _THINKING_CONTEXT.set((conversation_id, workspace, step_index))
+    try:
+        yield
+    finally:
+        _THINKING_CONTEXT.reset(token)
+
+
+def current_thinking_context() -> tuple[str | None, str | None, int | None]:
+    return _THINKING_CONTEXT.get() or (None, None, None)
+
 
 class TelemetryConflict(Exception):
     """``start`` / ``stop`` 与当前状态冲突（由路由层翻译为 409）。"""
@@ -111,6 +138,7 @@ class TelemetryRecord:
     took_ms: int = 0
     step_index: int | None = None
     tool: str | None = None
+    kind: str = ""
     target: str | None = None
     status: str = ""
     result_size: int | None = None
@@ -328,6 +356,7 @@ def _row(
         _fmt_duration(record.took_ms, True),
         _optional(record.step_index),
         _text(record.tool),
+        _text(record.kind),
         _text(record.target),
         _status_cell(record),
         _optional(record.result_size),
@@ -361,6 +390,39 @@ def _row(
     return row
 
 
+def _summary_records(session: _Session) -> list[TelemetryRecord]:
+    """One row per public metric total, appended at export for A/B comparison."""
+    totals = {"thinking": 0, "lookup": 0, "read": 0, "write": 0}
+    counts = dict.fromkeys(totals, 0)
+    for record in session.records:
+        if record.category == THINKING:
+            totals["thinking"] += record.took_ms
+            counts["thinking"] += 1
+        elif record.category == TOOL and record.kind in totals:
+            totals[record.kind] += record.took_ms
+            counts[record.kind] += 1
+    started = session.started_at.isoformat()
+    finished = datetime.now(tz=session.tz).isoformat()
+    return [
+        TelemetryRecord(
+            workspaces=None,
+            conversation_title=None,
+            conversation_id=None,
+            category=SUMMARY,
+            trigger_id=None,
+            started_at=started,
+            finished_at=finished,
+            took_ms=totals[key],
+            tool="summary",
+            kind=key,
+            target=f"{key}_total_ms",
+            status="ok",
+            result_size=counts[key],
+        )
+        for key in ("thinking", "lookup", "read", "write")
+    ]
+
+
 def _render_csv(session: _Session, titles: dict[str, str] | None = None) -> str:
     """把会话内的记录渲染为 UTF-8(BOM) CSV；额度和转义交给 csv 模块。"""
     resolved_titles = titles or {}
@@ -368,6 +430,9 @@ def _render_csv(session: _Session, titles: dict[str, str] | None = None) -> str:
     writer = csv.writer(buffer, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
     writer.writerow(CSV_HEADER)
     for seq, record in enumerate(session.records, start=1):
+        writer.writerow(_row(seq, record, session.tz, resolved_titles))
+    summary = _summary_records(session)
+    for seq, record in enumerate(summary, start=len(session.records) + 1):
         writer.writerow(_row(seq, record, session.tz, resolved_titles))
     if session.truncated:
         note = [
@@ -640,6 +705,14 @@ class RetrievalTelemetry:
 
         ``tool`` 列固定为 ``llm``，``target`` 列放模型名；检索专属列留空。
         """
+        context_conversation, context_workspace, context_step = (
+            current_thinking_context()
+        )
+        workspaces = workspaces if workspaces is not None else context_workspace
+        conversation_id = (
+            conversation_id if conversation_id is not None else context_conversation
+        )
+        step_index = step_index if step_index is not None else context_step
         try:
             record = TelemetryRecord(
                 workspaces=workspaces,
@@ -652,6 +725,7 @@ class RetrievalTelemetry:
                 took_ms=duration_ms,
                 step_index=step_index,
                 tool="llm",
+                kind="thinking",
                 target=model,
                 status=status or "ok",
                 error=error,
@@ -670,6 +744,7 @@ class RetrievalTelemetry:
         duration_ms: int = 0,
         step_index: int | None = None,
         target: str | None = None,
+        kind: str = "other",
         status: str = "ok",
         result_size: int | None = None,
         error: str | None = None,
@@ -693,6 +768,7 @@ class RetrievalTelemetry:
                 took_ms=duration_ms,
                 step_index=step_index,
                 tool=tool,
+                kind=kind,
                 target=target,
                 status=status or "ok",
                 result_size=result_size,

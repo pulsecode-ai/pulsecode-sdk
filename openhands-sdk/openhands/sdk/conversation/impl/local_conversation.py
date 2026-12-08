@@ -3,6 +3,7 @@ import atexit
 import contextlib
 import copy
 import json
+import re
 import threading
 import time
 import uuid
@@ -198,6 +199,52 @@ def _action_summary(action: Action | None, limit: int = 200) -> str:
     except Exception:  # noqa: BLE001 - 摘要只是遥测字段，失败不得影响工具
         summary = type(action).__name__
     return summary[:limit]
+
+
+_TERMINAL_WRITE_RE = re.compile(
+    r"pytest|python\s+-m|npm\s|uv\s|pip\s|build|make\s|mv\s|cp\s|rm\s|del\s|"
+    r"remove-item|mkdir|sed\s+-i|set-content|out-file|new-item|touch|apply|patch|"
+    r"\bcheckout\b|\bpull\b|\breset\b|format",
+    re.IGNORECASE,
+)
+_TERMINAL_LOOKUP_RE = re.compile(
+    r"select-string|grep|\brg\b|findstr|get-childitem|\bls\b|\bdir\b|\bfind\b|glob",
+    re.IGNORECASE,
+)
+_TERMINAL_READ_RE = re.compile(
+    r"get-content|\bcat\b|\btype\b|head|tail|more|git\s+(status|diff|log|show)",
+    re.IGNORECASE,
+)
+
+
+def _terminal_kind(command: str) -> str:
+    if not command:
+        return "other"
+    if _TERMINAL_WRITE_RE.search(command):
+        return "write"
+    if _TERMINAL_LOOKUP_RE.search(command):
+        return "lookup"
+    if _TERMINAL_READ_RE.search(command):
+        return "read"
+    return "other"
+
+
+def _tool_kind(tool_name: str, action: Action | None) -> str:
+    """Classify a tool call for the public lookup/read/write metrics."""
+    payload = action.model_dump(exclude_none=True) if action is not None else {}
+    command = str(payload.get("command") or "")
+    if tool_name in {"code_search", "grep", "glob"}:
+        return "lookup"
+    if tool_name == "read_file":
+        return "read"
+    if tool_name == "terminal":
+        return _terminal_kind(command)
+    if tool_name == "file_editor":
+        if command == "view":
+            return "read"
+        if command in {"create", "str_replace", "insert", "undo_edit"}:
+            return "write"
+    return "other"
 
 
 ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
@@ -4128,6 +4175,7 @@ class LocalConversation(BaseConversation):
         action: Action | None,
         observation: Observation | None,
         status: str,
+        step_index: int | None = None,
         error: str | None = None,
     ) -> None:
         """Record one tool execution span into the shared telemetry buffer.
@@ -4150,8 +4198,10 @@ class LocalConversation(BaseConversation):
                 tool=tool_name,
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 target=_action_summary(action),
+                kind=_tool_kind(tool_name, action),
                 result_size=result_size,
                 status=status,
+                step_index=step_index,
                 workspaces=str(self.workspace.working_dir),
                 conversation_id=str(self._state.id),
                 error=error,
