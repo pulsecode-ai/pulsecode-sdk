@@ -43,18 +43,32 @@ USER_SEARCH = "user_search"
 API_SEARCH = "api_search"
 INDEX_MAINTENANCE = "index_maintenance"
 
+# Public spans recorded for every conversation, whether or not the code index
+# is on. Retrieval-specific categories stay only when code indexing runs.
+THINKING = "thinking"
+TOOL = "tool"
 
+_PUBLIC_SPAN_CATEGORIES: frozenset[str] = frozenset({THINKING, TOOL})
+
+# Three leading columns, then common columns shared by every row, then columns
+# that only a retrieval / index-maintenance row fills. The layout is fixed so a
+# CSV taken with the code index on and one taken with it off are comparable.
 CSV_HEADER = [
     "seq",
     "workspace_conversation_title_conversation_id",
     "category_trigger_id",
     "started_at",
     "finished_at",
+    "duration_ms",
+    "step_index",
+    "tool",
+    "target",
+    "status",
+    "result_size",
     "query",
     "mode",
     "top_k",
     "path_filter",
-    "took_ms",
     "lexical_ms",
     "vector_ms",
     "graph_ms",
@@ -70,6 +84,9 @@ CSV_HEADER = [
     "embedding_model",
     "error",
 ]
+
+# Count of the retrieval-only columns after the common block.
+_RETRIEVAL_COLUMNS = 18
 
 
 class TelemetryConflict(Exception):
@@ -92,6 +109,11 @@ class TelemetryRecord:
     top_k: int | None = None
     path_filter: str | None = None
     took_ms: int = 0
+    step_index: int | None = None
+    tool: str | None = None
+    target: str | None = None
+    status: str = ""
+    result_size: int | None = None
     lexical_ms: int = 0
     vector_ms: int = 0
     graph_ms: int = 0
@@ -261,6 +283,15 @@ def _error_cell(record: TelemetryRecord) -> str:
     return error
 
 
+def _status_cell(record: TelemetryRecord) -> str:
+    """Explicit status, else derived from the error/degraded signal."""
+    if record.status:
+        return record.status
+    if record.error or record.degraded:
+        return "error"
+    return "ok"
+
+
 def _row(
     seq: int,
     record: TelemetryRecord,
@@ -271,38 +302,63 @@ def _row(
     category_trigger = " - ".join(
         [_text(record.category, "-"), _text(record.trigger_id, "-")]
     )
-    # 索引维护不属于任何召回通道，CSV 里用 ``index`` 明确标识。
-    mode_cell = "index" if record.category == INDEX_MAINTENANCE else record.mode
+    is_public_span = record.category in _PUBLIC_SPAN_CATEGORIES
+    # 索引维护不属于任何召回通道，CSV 里用 ``index`` 明确标识；thinking/tool
+    # 是公共 span，不属于任何检索模式，mode 留空。
+    if is_public_span:
+        mode_cell = ""
+    elif record.category == INDEX_MAINTENANCE:
+        mode_cell = "index"
+    else:
+        mode_cell = record.mode
     mode = (mode_cell or "").strip().lower()
-    lexical_participated = mode in {"hybrid", "lexical", "graph"}
-    vector_participated = mode in {"hybrid", "vector"}
-    graph_participated = mode in {"hybrid", "graph"}
-    return [
+    lexical_participated = not is_public_span and mode in {
+        "hybrid",
+        "lexical",
+        "graph",
+    }
+    vector_participated = not is_public_span and mode in {"hybrid", "vector"}
+    graph_participated = not is_public_span and mode in {"hybrid", "graph"}
+    row = [
         str(seq),
         workspaces,
         category_trigger,
         _fmt_local_time(record.started_at, tz),
         _fmt_local_time(record.finished_at, tz),
-        record.query,
-        mode_cell,
-        _optional(record.top_k),
-        _optional(record.path_filter),
         _fmt_duration(record.took_ms, True),
-        _fmt_duration(record.lexical_ms, lexical_participated),
-        _fmt_duration(record.vector_ms, vector_participated),
-        _fmt_duration(record.graph_ms, graph_participated),
-        _fmt_duration(_overhead_ms(record), True),
-        str(record.stale_retries),
-        str(record.hits),
-        _format_score(record.top_score),
-        _optional(record.top_path),
-        _optional(record.index_state),
-        _optional(record.files_indexed),
-        _optional(record.files_total),
-        _optional(record.channels),
-        _optional(record.embedding_model),
-        _error_cell(record),
+        _optional(record.step_index),
+        _text(record.tool),
+        _text(record.target),
+        _status_cell(record),
+        _optional(record.result_size),
     ]
+    if is_public_span:
+        # Public spans have no retrieval metrics; keep the columns, leave empty.
+        row.extend([""] * _RETRIEVAL_COLUMNS)
+        return row
+    row.extend(
+        [
+            record.query,
+            mode_cell,
+            _optional(record.top_k),
+            _optional(record.path_filter),
+            _fmt_duration(record.lexical_ms, lexical_participated),
+            _fmt_duration(record.vector_ms, vector_participated),
+            _fmt_duration(record.graph_ms, graph_participated),
+            _fmt_duration(_overhead_ms(record), True),
+            str(record.stale_retries),
+            str(record.hits),
+            _format_score(record.top_score),
+            _optional(record.top_path),
+            _optional(record.index_state),
+            _optional(record.files_indexed),
+            _optional(record.files_total),
+            _optional(record.channels),
+            _optional(record.embedding_model),
+            _error_cell(record),
+        ]
+    )
+    return row
 
 
 def _render_csv(session: _Session, titles: dict[str, str] | None = None) -> str:
@@ -563,6 +619,87 @@ class RetrievalTelemetry:
             )
         except Exception as exc:  # noqa: BLE001 - 遥测失败不得影响主流程
             logger.warning("索引维护遥测拼装失败（已忽略）：error=%s", exc)
+            return False
+        return self.record(record)
+
+    def record_thinking(
+        self,
+        *,
+        model: str,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+        duration_ms: int = 0,
+        step_index: int | None = None,
+        status: str = "ok",
+        error: str | None = None,
+        workspaces: str | None = None,
+        conversation_id: str | None = None,
+        conversation_title: str | None = None,
+    ) -> bool:
+        """记录一次 LLM completion（公共 ``thinking`` span）。
+
+        ``tool`` 列固定为 ``llm``，``target`` 列放模型名；检索专属列留空。
+        """
+        try:
+            record = TelemetryRecord(
+                workspaces=workspaces,
+                conversation_title=conversation_title,
+                conversation_id=conversation_id,
+                category=THINKING,
+                trigger_id=None,
+                started_at=started_at or now_iso(),
+                finished_at=finished_at or now_iso(),
+                took_ms=duration_ms,
+                step_index=step_index,
+                tool="llm",
+                target=model,
+                status=status or "ok",
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测失败不得影响主流程
+            logger.warning("thinking 遥测拼装失败（已忽略）：error=%s", exc)
+            return False
+        return self.record(record)
+
+    def record_tool(
+        self,
+        *,
+        tool: str,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+        duration_ms: int = 0,
+        step_index: int | None = None,
+        target: str | None = None,
+        status: str = "ok",
+        result_size: int | None = None,
+        error: str | None = None,
+        workspaces: str | None = None,
+        conversation_id: str | None = None,
+        conversation_title: str | None = None,
+    ) -> bool:
+        """记录一次工具执行（公共 ``tool`` span）。
+
+        工具名放 ``tool`` 列、参数摘要放 ``target`` 列；检索专属列留空。
+        """
+        try:
+            record = TelemetryRecord(
+                workspaces=workspaces,
+                conversation_title=conversation_title,
+                conversation_id=conversation_id,
+                category=TOOL,
+                trigger_id=None,
+                started_at=started_at or now_iso(),
+                finished_at=finished_at or now_iso(),
+                took_ms=duration_ms,
+                step_index=step_index,
+                tool=tool,
+                target=target,
+                status=status or "ok",
+                result_size=result_size,
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测失败不得影响主流程
+            logger.warning("tool 遥测拼装失败（已忽略）：error=%s", exc)
             return False
         return self.record(record)
 

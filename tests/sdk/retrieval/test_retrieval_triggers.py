@@ -140,3 +140,18 @@ def test_disabled_by_environment(tmp_path, monkeypatch) -> None:
         assert manager.update_calls == []
     finally:
         controller.close()
+
+
+def test_explicit_enabled_false_skips_all_triggers(tmp_path) -> None:
+    """会话级开关关闭时，SessionStart / on_file_write / on_terminal 都不触发。"""
+    manager = _FakeManager()
+    controller = _controller(tmp_path, manager, enabled=False, terminal_debounce=0.05)
+    try:
+        controller.start()
+        controller.on_file_write("src/app.py")
+        controller.on_terminal()
+        time.sleep(0.2)
+        assert manager.ensure_calls == 0
+        assert manager.update_calls == []
+    finally:
+        controller.close()

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import json
 import os
 import threading
+import time
 import warnings
 from collections.abc import (
     AsyncIterable,
@@ -177,6 +179,63 @@ _serialized_is_subscription = ContextVar(
 )
 
 __all__ = ["LLM"]
+
+
+def _emit_thinking_span(model: str, started: float, status: str) -> None:
+    """Record one LLM completion span; silence when not recording.
+
+    Telemetry is a read-only side channel: any failure here is logged and
+    swallowed so it can never affect the completion itself.
+    """
+    try:
+        # Imported lazily: the telemetry module lives under the retrieval
+        # package, which this module must not pull in at import time.
+        from openhands.sdk.retrieval.telemetry import get_telemetry
+
+        telemetry = get_telemetry()
+        if not telemetry.is_recording():
+            return
+        telemetry.record_thinking(
+            model=model,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            status=status,
+        )
+    except Exception as exc:  # noqa: BLE001 - 遥测失败不得影响 LLM 主流程
+        logger.warning("LLM thinking 遥测记录失败（已忽略）：error=%s", exc)
+
+
+def _record_thinking_span(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            return func(self, *args, **kwargs)
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            _emit_thinking_span(self.model, started, status)
+
+    return wrapper
+
+
+def _record_thinking_span_async(
+    func: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    @functools.wraps(func)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            return await func(self, *args, **kwargs)
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            _emit_thinking_span(self.model, started, status)
+
+    return wrapper
 
 
 # Exceptions we retry on
@@ -1950,6 +2009,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     # Chat Completion API
     # =========================================================================
 
+    @_record_thinking_span
     def completion(
         self,
         messages: list[Message],
@@ -2086,6 +2146,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     # =========================================================================
     # Async Chat Completion API
     # =========================================================================
+    @_record_thinking_span_async
     async def acompletion(
         self,
         messages: list[Message],

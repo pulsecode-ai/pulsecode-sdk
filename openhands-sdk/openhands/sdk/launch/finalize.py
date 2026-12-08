@@ -70,6 +70,7 @@ def finalize(
     extra_suffixes: Sequence[str] = (),
     client_tools: Sequence[Tool] = (),
     experimental_feature_tools: Sequence[Tool] = (),
+    disabled_tools: Sequence[str] = (),
     project_role: ProjectRole | None = None,
     load_memory: bool = False,
     managed_secrets: Collection[str] = (),
@@ -86,11 +87,17 @@ def finalize(
     Only an OpenHands :class:`~openhands.sdk.agent.Agent` gets them: an ACP
     agent runs its own tools, so it is left as it is.
 
+    ``disabled_tools`` names tools to drop from the runtime-resolved tool set
+    after :func:`launch_tool_specs` has expanded the defaults (e.g. a feature
+    switch that is off).
+
     ``project_role`` is set only by the agent server, for the coordinator and
     workers of a project; no launch request carries it.
     """
     if isinstance(source, ResolvedLaunch):
-        settings = _settings_for_runtime(source.settings, runtime)
+        settings = _settings_for_runtime(
+            source.settings, runtime, disabled_tools=disabled_tools
+        )
         try:
             agent: AgentBase = settings.create_agent()
         except (TypeError, ValueError) as exc:
@@ -122,13 +129,19 @@ def finalize(
 
 
 def _settings_for_runtime(
-    settings: OpenHandsAgentSettings | ACPAgentSettings, runtime: LaunchRuntime
+    settings: OpenHandsAgentSettings | ACPAgentSettings,
+    runtime: LaunchRuntime,
+    *,
+    disabled_tools: Sequence[str] = (),
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
     if not isinstance(settings, OpenHandsAgentSettings):
         return settings
     tools = launch_tool_specs(
         settings.tools, browser_available=runtime.browser_available
     )
+    if disabled_tools:
+        disabled = set(disabled_tools)
+        tools = [tool for tool in tools if tool.name not in disabled]
     return settings.model_copy(update={"tools": tools})
 
 

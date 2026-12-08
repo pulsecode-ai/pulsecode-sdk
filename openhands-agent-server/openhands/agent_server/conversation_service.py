@@ -34,8 +34,10 @@ from openhands.agent_server.exceptions import (
     UnavailableAgentTool,
 )
 from openhands.agent_server.experimental_features import (
+    CODE_INDEX,
     experimental_feature_tools,
     host_experimental_features,
+    is_enabled,
 )
 from openhands.agent_server.launch import (
     is_codex_source,
@@ -1684,6 +1686,9 @@ class ConversationService:
         experimental_features = (
             settings.experimental_features if host_features is None else host_features
         )
+        # Snapshot the switch for this conversation: the tool set, the index
+        # triggers and the REST gate all follow the value captured at creation.
+        code_index_enabled = is_enabled(experimental_features, CODE_INDEX.key)
 
         source = await asyncio.to_thread(
             launch_source,
@@ -1755,6 +1760,7 @@ class ConversationService:
                 experimental_feature_tools=experimental_feature_tools(
                     experimental_features
                 ),
+                disabled_tools=() if code_index_enabled else ("code_search",),
                 project_role=project_role,
                 load_memory=load_memory,
                 managed_secrets=(
@@ -1831,6 +1837,7 @@ class ConversationService:
             stored = StoredConversation.model_validate(
                 {
                     "id": conversation_id,
+                    "code_index_enabled": code_index_enabled,
                     **request_data,
                     "launched_agent_profile": (
                         launched_agent_profile.model_dump(mode="json")
@@ -1843,6 +1850,7 @@ class ConversationService:
         else:
             stored = StoredConversation(
                 id=conversation_id,
+                code_index_enabled=code_index_enabled,
                 launched_agent_profile=launched_agent_profile,
                 **request_data,
             )

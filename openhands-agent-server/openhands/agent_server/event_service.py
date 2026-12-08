@@ -1492,6 +1492,7 @@ class EventService:
             LocalConversation,
             agent=agent,
             workspace=workspace,
+            code_index_enabled=self.stored.code_index_enabled,
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,

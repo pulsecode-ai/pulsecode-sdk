@@ -36,6 +36,49 @@ def _start_with_shanghai(telemetry: RetrievalTelemetry) -> dict:
     return telemetry.start(timezone_name="Asia/Shanghai")
 
 
+def test_header_is_unified_and_fixed() -> None:
+    """统一表头：前三列 + 公共列 + 检索专属列，顺序与列数固定。"""
+    assert len(CSV_HEADER) == 29
+    assert CSV_HEADER[:3] == [
+        "seq",
+        "workspace_conversation_title_conversation_id",
+        "category_trigger_id",
+    ]
+    assert CSV_HEADER[3:11] == [
+        "started_at",
+        "finished_at",
+        "duration_ms",
+        "step_index",
+        "tool",
+        "target",
+        "status",
+        "result_size",
+    ]
+    assert CSV_HEADER[11:] == [
+        "query",
+        "mode",
+        "top_k",
+        "path_filter",
+        "lexical_ms",
+        "vector_ms",
+        "graph_ms",
+        "overhead_ms",
+        "stale_retries",
+        "hits",
+        "top_score",
+        "top_path",
+        "index_state",
+        "files_indexed",
+        "files_total",
+        "channels",
+        "embedding_model",
+        "error",
+    ]
+    # 旧的单列名已被统一的公共列取代。
+    assert "took_ms" not in CSV_HEADER
+    assert "degraded" not in CSV_HEADER
+
+
 def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
     telemetry = RetrievalTelemetry()
     started = telemetry.start()
@@ -76,33 +119,32 @@ def test_start_stop_roundtrip_writes_header_and_metrics() -> None:
 
     rows = _parse_csv(result["csv"])
     assert rows[0] == CSV_HEADER
-    assert len(CSV_HEADER) == 24
-    assert "degraded" not in CSV_HEADER
-    assert "overhead_ms" in CSV_HEADER
-    assert CSV_HEADER.index("overhead_ms") == CSV_HEADER.index("graph_ms") + 1
-    assert CSV_HEADER.index("index_state") == 18
-    assert CSV_HEADER.index("files_indexed") == 19
-    assert CSV_HEADER.index("files_total") == 20
-    assert CSV_HEADER.index("channels") == 21
-    assert CSV_HEADER.index("embedding_model") == 22
-    assert CSV_HEADER.index("error") == 23
 
     row = rows[1]
+    assert len(row) == len(CSV_HEADER)
     assert row[0] == "1"
     assert row[1] == "/work | demo | conv-1"
     assert row[2] == "agent_tool - evt-1"
-    assert row[5] == "where is main"
-    assert row[9] == "12"
-    assert row[10] == "3"
-    assert row[11] == "5"
-    assert row[12] == "4"
+    # 检索行没有公共 span 的 step/tool/target/result_size。
+    assert row[6] == ""
+    assert row[7] == ""
+    assert row[8] == ""
+    assert row[9] == "ok"
+    assert row[10] == ""
+    assert row[11] == "where is main"
+    assert row[12] == "hybrid"
+    assert row[13] == "10"
+    assert row[15] == "3"
+    assert row[16] == "5"
+    assert row[17] == "4"
     # took_ms(12) 恰好等于三路之和，overhead 为 0。
-    assert row[13] == "小于1毫秒"
-    assert row[14] == "1"
-    assert row[15] == "2"
-    assert row[16] == "0.5000"
-    assert row[17] == "src/main.py"
-    assert row[21] == "lexical:ok,vector:ok"
+    assert row[5] == "12"
+    assert row[18] == "小于1毫秒"
+    assert row[19] == "1"
+    assert row[20] == "2"
+    assert row[21] == "0.5000"
+    assert row[22] == "src/main.py"
+    assert row[26] == "lexical:ok,vector:ok"
 
     # 停止后回到空闲。
     assert telemetry.status()["state"] == STATE_IDLE
@@ -184,22 +226,22 @@ def test_category_and_trigger_columns_for_each_source() -> None:
     rows = _parse_csv(telemetry.stop()["csv"])
 
     assert rows[1][2] == "user_search - conv-9"
-    # 空 mode 下三路通道都不参与，只留 took/overhead。
-    assert rows[1][10] == ""
-    assert rows[1][11] == ""
-    assert rows[1][12] == ""
+    # 空 mode 下三路通道都不参与，只留 duration/overhead。
+    assert rows[1][15] == ""
+    assert rows[1][16] == ""
+    assert rows[1][17] == ""
     assert rows[2][2] == "index_maintenance - /w"
     assert rows[2][1] == "/w | workspace-level | -"
     # 索引维护行用 ``index`` 标识模式，不属于任何召回通道。
-    assert rows[2][6] == "index"
-    assert rows[2][10] == ""
-    assert rows[2][11] == ""
-    assert rows[2][12] == ""
+    assert rows[2][12] == "index"
+    assert rows[2][15] == ""
+    assert rows[2][16] == ""
+    assert rows[2][17] == ""
     # 索引维护没有召回检索的 query / hits。
-    assert rows[2][5] == ""
-    assert rows[2][15] == "0"
-    assert rows[2][18] == "ready"
-    assert rows[2][13] == "7"
+    assert rows[2][11] == ""
+    assert rows[2][20] == "0"
+    assert rows[2][23] == "ready"
+    assert rows[2][18] == "7"
 
 
 def test_index_maintenance_mode_cell_is_index_and_layout_unchanged() -> None:
@@ -210,13 +252,12 @@ def test_index_maintenance_mode_cell_is_index_and_layout_unchanged() -> None:
     rows = _parse_csv(telemetry.stop()["csv"])
 
     assert rows[0] == CSV_HEADER
-    assert len(CSV_HEADER) == 24
-    assert len(rows[1]) == 24
-    assert rows[1][6] == "index"
+    assert len(rows[1]) == len(CSV_HEADER)
+    assert rows[1][12] == "index"
     # index 不属于任何通道，三路耗时仍留空。
-    assert rows[1][10] == ""
-    assert rows[1][11] == ""
-    assert rows[1][12] == ""
+    assert rows[1][15] == ""
+    assert rows[1][16] == ""
+    assert rows[1][17] == ""
 
 
 def test_degraded_reason_is_merged_into_error_column() -> None:
@@ -235,8 +276,9 @@ def test_degraded_reason_is_merged_into_error_column() -> None:
     )
     rows = _parse_csv(telemetry.stop()["csv"])
 
-    assert rows[1][23] == "degraded: vector: embedder unavailable"
-    assert rows[2][23] == "degraded: vector: embedder unavailable; boom"
+    assert rows[1][28] == "degraded: vector: embedder unavailable"
+    assert rows[1][9] == "error"
+    assert rows[2][28] == "degraded: vector: embedder unavailable; boom"
 
 
 def test_times_render_in_session_timezone() -> None:
@@ -308,18 +350,18 @@ def test_durations_under_one_ms_and_overhead() -> None:
     rows = _parse_csv(telemetry.stop()["csv"])
 
     hybrid = rows[1]
-    assert hybrid[9] == "20"
-    assert hybrid[10] == "小于1毫秒"
-    assert hybrid[11] == "1"
-    assert hybrid[12] == "小于1毫秒"
-    assert hybrid[13] == "19"
+    assert hybrid[5] == "20"
+    assert hybrid[15] == "小于1毫秒"
+    assert hybrid[16] == "1"
+    assert hybrid[17] == "小于1毫秒"
+    assert hybrid[18] == "19"
 
     lexical_only = rows[2]
-    assert lexical_only[9] == "小于1毫秒"
-    assert lexical_only[10] == "小于1毫秒"
+    assert lexical_only[5] == "小于1毫秒"
+    assert lexical_only[15] == "小于1毫秒"
     # vector / graph 未参与 lexical 模式，留空而不是伪造 0。
-    assert lexical_only[11] == ""
-    assert lexical_only[12] == ""
+    assert lexical_only[16] == ""
+    assert lexical_only[17] == ""
 
 
 def test_conversation_titles_backfill_and_index_maintenance_label() -> None:
@@ -349,10 +391,83 @@ def test_csv_escapes_commas_quotes_and_newlines() -> None:
         query='a,b "quoted"\nline',
     )
     rows = _parse_csv(telemetry.stop()["csv"])
-    assert rows[1][5] == 'a,b "quoted"\nline'
+    assert rows[1][11] == 'a,b "quoted"\nline'
 
 
 def test_get_telemetry_is_process_singleton() -> None:
     from openhands.sdk.retrieval.telemetry import get_telemetry
 
     assert get_telemetry() is get_telemetry()
+
+
+def test_thinking_and_tool_spans_fill_common_columns() -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start(utc_offset_minutes=-480)
+
+    assert telemetry.record_thinking(model="gpt-4o", duration_ms=0, status="ok")
+    assert telemetry.record_tool(
+        tool="terminal",
+        duration_ms=2,
+        target="ls -la",
+        result_size=0,
+        status="empty",
+        workspaces="/w",
+        conversation_id="conv-1",
+    )
+    assert telemetry.status()["record_count"] == 2
+
+    rows = _parse_csv(telemetry.stop()["csv"])
+
+    thinking = rows[1]
+    assert thinking[2] == "thinking - -"
+    assert thinking[5] == "小于1毫秒"
+    assert thinking[6] == ""
+    assert thinking[7] == "llm"
+    assert thinking[8] == "gpt-4o"
+    assert thinking[9] == "ok"
+    assert thinking[10] == ""
+    # thinking 不属于任何检索模式，检索专属列整段留空。
+    assert thinking[11:] == [""] * 18
+
+    tool = rows[2]
+    assert tool[2] == "tool - -"
+    assert tool[5] == "2"
+    assert tool[7] == "terminal"
+    assert tool[8] == "ls -la"
+    assert tool[9] == "empty"
+    assert tool[10] == "0"
+    assert tool[12] == ""
+    assert tool[11:] == [""] * 18
+
+
+def test_code_index_off_csv_has_only_public_columns_filled() -> None:
+    """关闭态只会有 thinking/tool 行，检索专属列留空而不是缺列。"""
+    telemetry = RetrievalTelemetry()
+    telemetry.start()
+    telemetry.record_thinking(model="gpt-4o", duration_ms=5)
+    telemetry.record_tool(
+        tool="file_editor", duration_ms=1, status="ok", result_size=12
+    )
+
+    rows = _parse_csv(telemetry.stop()["csv"])
+    assert len(rows[0]) == len(CSV_HEADER)
+    for row in rows[1:]:
+        assert len(row) == len(CSV_HEADER)
+        # 公共列有值。
+        assert row[9]
+        # 检索专属列全部为空。
+        assert row[11:] == [""] * 18
+
+
+def test_span_record_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    telemetry = RetrievalTelemetry()
+    telemetry.start()
+
+    def _raise(**_unused: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(telemetry_module, "TelemetryRecord", _raise)
+
+    # 拼装失败只记日志并返回 False，绝不抛到调用方的主流程。
+    assert telemetry.record_thinking(model="gpt-4o") is False
+    assert telemetry.record_tool(tool="terminal") is False

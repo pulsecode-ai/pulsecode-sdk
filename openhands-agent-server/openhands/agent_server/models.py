@@ -149,6 +149,14 @@ class StoredConversation(ConversationConfig):
             "`agent_settings`."
         ),
     )
+    code_index_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether the code index was enabled when this conversation was "
+            "created. Snapshotted so toggling the feature switch only affects "
+            "conversations started afterwards."
+        ),
+    )
 
 
 class _ConversationInfoBase(BaseModel):

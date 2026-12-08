@@ -23,7 +23,12 @@ from pydantic import BaseModel, Field
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
     get_conversation_service,
+    get_settings_store,
     get_workspaces_store,
+)
+from openhands.agent_server.experimental_features import (
+    CODE_INDEX,
+    feature_enabled_now,
 )
 from openhands.agent_server.index_service import (
     BUILDING_STATE,
@@ -31,7 +36,11 @@ from openhands.agent_server.index_service import (
     SearchMode,
     get_index_service,
 )
-from openhands.agent_server.persistence import FileWorkspacesStore, run_store
+from openhands.agent_server.persistence import (
+    FileSettingsStore,
+    FileWorkspacesStore,
+    run_store,
+)
 from openhands.agent_server.retrieval_debug_router import retrieval_debug_router
 from openhands.sdk.errors import Invalid, NotFound, OperationFailed
 from openhands.sdk.retrieval import IndexStatus, SearchResponse
@@ -229,6 +238,16 @@ def _require_query(query: str) -> None:
         raise Invalid({"code": "EMPTY_QUERY", "message": "query 不能为空"})
 
 
+async def _require_code_index(settings_store: FileSettingsStore) -> None:
+    """404 when the code-index switch is off.
+
+    Debug routes (``/api/retrieval/debug/*``) are deliberately not gated so the
+    CSV can still be exported while indexing is disabled.
+    """
+    if not await feature_enabled_now(CODE_INDEX.key, settings_store):
+        raise NotFound({"code": "CODE_INDEX_DISABLED", "message": "代码索引已关闭"})
+
+
 async def _conversation_workspace(
     conversation_id: UUID, service: ConversationService
 ) -> tuple[str, str | None]:
@@ -252,8 +271,10 @@ async def index_status(
     workspace: Annotated[str, Query(min_length=1, description=_WORKSPACE_DESCRIPTION)],
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> IndexStatus | JSONResponse:
     """返回工作区索引的状态快照。"""
+    await _require_code_index(settings_store)
     path, registered = await _resolve_workspace(workspace, store)
     return await service.status(path, registered=registered)
 
@@ -264,8 +285,10 @@ async def index_resolve(
     workspace: Annotated[str, Query(min_length=1, description=_WORKSPACE_DESCRIPTION)],
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> ResolveResponse | JSONResponse:
     """只读解析项目根，不打开索引、不创建索引目录、不写 .gitignore。"""
+    await _require_code_index(settings_store)
     path, registered, exists = await _resolve_workspace_maybe_missing(workspace, store)
     result = await service.resolve(path, exists=exists, registered=registered)
     return ResolveResponse(**result)
@@ -280,12 +303,14 @@ async def index_ensure(
     payload: EnsureRequest,
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> IndexStatus | EnsureAcceptedResponse | JSONResponse:
     """确保索引可用：必要时建立，``force`` 时全量重建。
 
     ``background=true`` 时只提交后台建索引并立即返回 202 语义的受理响应，
     不阻塞到构建完成；默认（``background=false``）保持原有同步语义。
     """
+    await _require_code_index(settings_store)
     path, registered = await _resolve_workspace(payload.workspace, store)
     if payload.background:
         # ensure_background 内部会解析项目根（可能调起 git），放到线程执行避免
@@ -301,8 +326,10 @@ async def index_rebuild(
     payload: RebuildRequest,
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> RebuildResponse | JSONResponse:
     """在后台开始一次全量重建；已有重建时默认返回 409。"""
+    await _require_code_index(settings_store)
     path, registered = await _resolve_workspace(payload.workspace, store)
     result = await service.rebuild(
         path,
@@ -318,8 +345,10 @@ async def index_rebuild_cancel(
     payload: WorkspaceRequest,
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> CancelResponse | JSONResponse:
     """请求中止进行中的重建。"""
+    await _require_code_index(settings_store)
     path, registered = await _resolve_workspace(payload.workspace, store)
     result = await service.cancel_rebuild(path, registered=registered)
     return CancelResponse(**result)
@@ -331,8 +360,10 @@ async def search(
     payload: SearchRequest,
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> SearchResponse | JSONResponse:
     """在工作区索引上做融合检索。"""
+    await _require_code_index(settings_store)
     _require_query(payload.query)
     path, registered = await _resolve_workspace(payload.workspace, store)
     return await service.search(
@@ -353,8 +384,10 @@ async def graph_impact(
     path: Annotated[str, Query(min_length=1, description="变更文件的相对路径")],
     service: Annotated[IndexService, Depends(get_index_service)],
     store: Annotated[FileWorkspacesStore, Depends(get_workspaces_store)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> ImpactResponse | JSONResponse:
     """查询一个文件的上下游影响域；管理器未提供该能力时返回 501。"""
+    await _require_code_index(settings_store)
     resolved, registered = await _resolve_workspace(workspace, store)
     result = await service.impact(resolved, path, registered=registered)
     return ImpactResponse(**result)
@@ -370,8 +403,10 @@ async def conversation_search(
     payload: SearchOptions,
     service: Annotated[IndexService, Depends(get_index_service)],
     conversations: Annotated[ConversationService, Depends(get_conversation_service)],
+    settings_store: Annotated[FileSettingsStore, Depends(get_settings_store)],
 ) -> SearchResponse | JSONResponse:
     """用会话自己的工作目录做检索，调用方无需传 workspace。"""
+    await _require_code_index(settings_store)
     _require_query(payload.query)
     workspace, title = await _conversation_workspace(conversation_id, conversations)
     return await service.search(

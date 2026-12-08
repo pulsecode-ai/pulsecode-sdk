@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -1721,10 +1722,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
 
         # Execute actions!
+        started = time.perf_counter()
+        observation: Observation | None = None
+        span_status = "ok"
         try:
             if should_enable_observability():
                 tool_name = extract_action_name(action_event)
-                observation: Observation = observe(
+                observation = observe(
                     name=tool_name,
                     span_type="TOOL",
                     # Only the action is input; the conversation would serialize
@@ -1740,6 +1744,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         except ValueError as e:
             # Tool execution raised a ValueError (e.g., invalid argument combination)
             # Convert to AgentErrorEvent so the agent can correct itself
+            span_status = "error"
             err = f"Error executing tool '{tool.name}': {e}"
             logger.warning(err)
             error_event = AgentErrorEvent(
@@ -1749,6 +1754,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 classification=AGENT_OUTCOME,
             )
             return [error_event]
+        except BaseException:
+            span_status = "error"
+            raise
+        finally:
+            # The single tool-execution span entry: a main-loop call records a
+            # ``tool`` telemetry row here, mirroring ``execute_tool``.
+            conversation.record_tool_execution_span(
+                tool.name,
+                started,
+                action=action_event.action,
+                observation=observation,
+                status=span_status,
+            )
 
         obs_event = ObservationEvent(
             observation=observation,
