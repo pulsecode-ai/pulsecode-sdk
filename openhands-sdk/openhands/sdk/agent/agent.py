@@ -83,6 +83,7 @@ from openhands.sdk.observability.laminar import (
     should_enable_observability,
 )
 from openhands.sdk.observability.utils import extract_action_name
+from openhands.sdk.retrieval.telemetry import thinking_context
 from openhands.sdk.tool import (
     Action,
     Observation,
@@ -949,14 +950,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
 
         try:
-            llm_response = self.llm.generate(
-                messages=_messages,
-                tools=list(self.tools_map.values()),
-                store=False,
-                add_security_risk_prediction=True,
-                on_token=stream.token_callback,
-                call_context=call_context,
-            )
+            with thinking_context(
+                str(state.id),
+                str(conversation.workspace.working_dir),
+                len(state.events),
+            ):
+                llm_response = self.llm.generate(
+                    messages=_messages,
+                    tools=list(self.tools_map.values()),
+                    store=False,
+                    add_security_risk_prediction=True,
+                    on_token=stream.token_callback,
+                    call_context=call_context,
+                )
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
@@ -1170,14 +1176,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             # and state snapshots aren't blocked for the whole response. No-op
             # unless the run loop holds the lock (e.g. direct astep() in tests).
             async with conversation._released_state_lock_during_io():
-                llm_response = await self.llm.agenerate(
-                    messages=_messages,
-                    tools=list(self.tools_map.values()),
-                    store=False,
-                    add_security_risk_prediction=True,
-                    on_token=stream.token_callback,
-                    call_context=call_context,
-                )
+                with thinking_context(
+                    str(state.id),
+                    str(conversation.workspace.working_dir),
+                    len(state.events),
+                ):
+                    llm_response = await self.llm.agenerate(
+                        messages=_messages,
+                        tools=list(self.tools_map.values()),
+                        store=False,
+                        add_security_risk_prediction=True,
+                        on_token=stream.token_callback,
+                        call_context=call_context,
+                    )
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
@@ -1766,6 +1777,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 action=action_event.action,
                 observation=observation,
                 status=span_status,
+                step_index=len(conversation.state.events),
             )
 
         obs_event = ObservationEvent(

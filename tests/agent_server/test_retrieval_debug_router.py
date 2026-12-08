@@ -70,7 +70,7 @@ def test_start_status_stop_roundtrip(client: TestClient) -> None:
     assert result["csv_filename"].endswith("-log.csv")
     rows = _parse_csv(result["csv"])
     assert rows[0] == CSV_HEADER
-    assert rows[1][11] == "boost"
+    assert rows[1][12] == "boost"
 
     # 停止后回到空闲，状态端点如实返回。
     assert client.get("/api/retrieval/debug/status").json()["state"] == "idle"
