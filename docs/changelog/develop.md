@@ -161,3 +161,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 
 ### 2026-12-06 修订：索引守卫改为「索引 ready 就走索引」
 - 去掉 `MIN_FILES_TOTAL_FOR_GUARD=500` 门槛（`files_total` 只统计被索引的源码数，与全盘扫描代价不符：huizhitong 索引 160 文件、但目录含 venv/依赖 1 万+ 文件、全盘 grep 18.5s）。现判据：**索引 `ready` 且非空（files_total>0）即拦截代码定位命令走 code_search**；仅空索引(files_total=0)/未就绪/无索引 才放行。测试 `test_index_guard` 同步（48 passed）。
+
+## 2026-12-10 修复：添加工作区时自动 `git init`（消除 plain 降级索引）
+
+- **缺陷**：把从未 `git init` 的目录添加为工作区时，注册瞬间 `resolve_project_root` 识别为 `mode="plain"`，索引枚举降级为 `os.walk` 全量遍历——用户 `.gitignore` 完全失效，垃圾文件灌进索引候选；而原有的自动 `git init` 只在首次开对话时执行（`EventService._prepare_workspace_dir`），时机太晚且 `IndexManager` 已缓存 plain 模式，不会自动切回 git 枚举。
+- **修复**：抽出公共助手 `openhands-agent-server/openhands/agent_server/workspace_git.py::ensure_git_repository`（validate → 已是仓跳过 → `_GIT_INIT_LOCK` 下 `git init`，失败仅 warning；`create=False` 时目录不存在则跳过，与 `ensure_background` 语义一致）；`workspaces_router.add_workspaces` 在触发后台建索引**之前**对每个已存在的工作区目录 `await asyncio.to_thread(ensure_git_repository, path)`，使索引从第一次就走 `git ls-files`、尊重 `.gitignore`。`EventService._prepare_workspace_dir` 改为薄封装（`create=True`），会话启动行为不变。`/parents` 端点不触发索引、不改动。
+- **分支**：`feature/workspace-auto-git-init`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：`pytest tests/agent_server/test_workspaces_router.py`（19 passed，含新增 3 例：非 git 目录注册后出现 `.git`、已有仓幂等不重置、不存在路径保持 inert）+ `test_event_service.py`（141 passed）；pre-commit 全过（ruff lint/format、pyright、事件循环阻塞检查等 10 项）。
