@@ -543,7 +543,8 @@ class LLMEmbedder:
             if status >= 400:
                 raise EmbeddingError(
                     f"embedding request rejected: status={status} "
-                    f"reason={response.reason_phrase[:200]}"
+                    f"reason={response.reason_phrase[:200]} "
+                    f"body={response.text[:500]}"
                 )
 
             return self._parse_response(

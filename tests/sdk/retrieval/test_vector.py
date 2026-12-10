@@ -276,3 +276,24 @@ def test_llm_embedder_backoff_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
         embedder.embed(["a"])
 
     assert delays == [1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+def test_llm_embedder_reject_includes_response_body() -> None:
+    """4xx 拒绝时错误消息包含响应 body（如 SiliconFlow code=20015），便于定位。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "code": 20015,
+                "message": "The parameter is invalid. Please check again.",
+            },
+        )
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(EmbeddingError, match=r"20015"):
+        embedder.embed(["x" * 40000])

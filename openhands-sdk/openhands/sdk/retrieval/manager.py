@@ -100,6 +100,8 @@ from openhands.sdk.retrieval.vector import (
 
 logger = logging.getLogger(__name__)
 
+MAX_EMBED_CHARS = 24000
+
 _COMMAND_WRITE_RE = re.compile(
     r"pytest|python\s+-m|npm\s|uv\s|pip\s|build|make\s|mv\s|cp\s|rm\s|del\s|"
     r"remove-item|mkdir|sed\s+-i|set-content|out-file|new-item|touch|apply|patch|"
@@ -772,27 +774,40 @@ class IndexManager:
     ) -> None:
         if not chunks:
             return
-        texts = [chunk.body for chunk in chunks]
+        embeddable = [c for c in chunks if len(c.body) <= MAX_EMBED_CHARS]
+        dropped = len(chunks) - len(embeddable)
+        if dropped:
+            logger.warning(
+                "跳过超长块（超过嵌入输入上限，不阻塞构建）：relpath=%s dropped=%d "
+                "max_chars=%d",
+                relpath,
+                dropped,
+                MAX_EMBED_CHARS,
+            )
+            self._vector_pending += dropped
+        if not embeddable:
+            return
+        texts = [chunk.body for chunk in embeddable]
         try:
             embeddings = self._embedder.embed(texts)
-        except EmbeddingError:
-            # 真实嵌入失败（超时/网络/400 重试耗尽）不降级，向上冒泡。
-            raise
+        except EmbeddingError as exc:
+            # 真实嵌入失败（超时/网络/400 重试耗尽）不降级，带上文件路径冒泡。
+            raise EmbeddingError(f"{exc} (relpath={relpath})") from exc
         except Exception as exc:  # noqa: BLE001 - 非嵌入协议异常仍降级
             logger.warning("嵌入失败，跳过向量写入：relpath=%s error=%s", relpath, exc)
             self._vector_pending += len(chunks)
             return
-        if len(embeddings) != len(chunks):
-            logger.warning(
-                "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
-                relpath,
-                len(chunks),
-                len(embeddings),
-            )
-            self._vector_pending += len(chunks)
-            return
+            if len(embeddings) != len(embeddable):
+                logger.warning(
+                    "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
+                    relpath,
+                    len(embeddable),
+                    len(embeddings),
+                )
+                self._vector_pending += len(embeddable)
+                return
 
-        ids = [chunk.chunk_id for chunk in chunks]
+        ids = [chunk.chunk_id for chunk in embeddable]
         metadatas = [
             {
                 "relpath": relpath,
@@ -803,13 +818,13 @@ class IndexManager:
                 "snippet": chunk.body[:DEFAULT_MAX_CHARS],
                 "truncated": len(chunk.body) > DEFAULT_MAX_CHARS,
             }
-            for chunk in chunks
+            for chunk in embeddable
         ]
         try:
             bundle.vector.upsert(ids, texts, metadatas, embeddings)
         except Exception as exc:  # noqa: BLE001
             logger.warning("向量写入失败：relpath=%s error=%s", relpath, exc)
-            self._vector_pending += len(chunks)
+            self._vector_pending += len(embeddable)
             return
         self._chunk_ids_by_path[relpath] = set(ids)
 

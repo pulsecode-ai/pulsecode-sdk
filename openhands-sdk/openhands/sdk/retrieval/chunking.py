@@ -80,8 +80,8 @@ def chunk_file(
     5. 正文去空白后为空的块（纯空行/注释）会被丢弃。
 
     Returns:
-        按 ``start_line`` 升序、无重复起始行的块列表；同一输入多次调用结果
-        完全一致（``chunk_id`` 稳定）。
+        按 ``start_line`` 升序、无重复块（``chunk_id`` 唯一）的块列表；同一输入
+        多次调用结果完全一致（``chunk_id`` 稳定）。
     """
     if window_lines < 1:
         raise ValueError(f"window_lines 必须为正整数：{window_lines}")
@@ -231,8 +231,8 @@ def _split_by_max_chars(
 ) -> list[tuple[int, int, str]]:
     """把 ``[start, end]`` 按行拆成若干正文不超过 ``max_chars`` 的连续区间。
 
-    单行本身超过 ``max_chars`` 时无法在行内安全切分，该行独占一个区间，
-    其正文长度可能超过上限，但保证行号连续且不跨块重叠。
+    单行本身超过 ``max_chars`` 时（minified 产物、lockfile 等），按 ``max_chars``
+    字符窗口硬切分为多个共享同一行号的块；不产生超限正文。
     """
     pieces: list[tuple[int, int, str]] = []
     buffer: list[str] = []
@@ -248,6 +248,14 @@ def _split_by_max_chars(
             buffer_start = line_no
             buffer_len = 0
             addition = len(line)
+        if len(line) > max_chars:
+            for window_start in range(0, len(line), max_chars):
+                pieces.append(
+                    (line_no, line_no, line[window_start : window_start + max_chars])
+                )
+            buffer_start = line_no + 1
+            buffer_len = 0
+            continue
         buffer.append(line)
         buffer_len += addition
 
@@ -262,12 +270,16 @@ def _join_lines(lines: list[str], start: int, end: int) -> str:
 
 
 def _drop_duplicate_starts(chunks: list[Chunk]) -> list[Chunk]:
-    """按 ``start_line`` 去重，保证同一文件内不出现重复起始行。"""
+    """按 ``chunk_id`` 去重，同一文件内不出现重复块。
+
+    超长单行硬切分出的多个窗口共享同一 ``start_line``，内容互不相同，
+    不属于重复，必须全部保留。
+    """
     result: list[Chunk] = []
-    seen: set[int] = set()
+    seen: set[str] = set()
     for chunk in chunks:
-        if chunk.start_line in seen:
+        if chunk.chunk_id in seen:
             continue
-        seen.add(chunk.start_line)
+        seen.add(chunk.chunk_id)
         result.append(chunk)
     return result

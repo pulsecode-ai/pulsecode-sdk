@@ -168,3 +168,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：抽出公共助手 `openhands-agent-server/openhands/agent_server/workspace_git.py::ensure_git_repository`（validate → 已是仓跳过 → `_GIT_INIT_LOCK` 下 `git init`，失败仅 warning；`create=False` 时目录不存在则跳过，与 `ensure_background` 语义一致）；`workspaces_router.add_workspaces` 在触发后台建索引**之前**对每个已存在的工作区目录 `await asyncio.to_thread(ensure_git_repository, path)`，使索引从第一次就走 `git ls-files`、尊重 `.gitignore`。`EventService._prepare_workspace_dir` 改为薄封装（`create=True`），会话启动行为不变。`/parents` 端点不触发索引、不改动。
 - **分支**：`feature/workspace-auto-git-init`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：`pytest tests/agent_server/test_workspaces_router.py`（19 passed，含新增 3 例：非 git 目录注册后出现 `.git`、已有仓幂等不重置、不存在路径保持 inert）+ `test_event_service.py`（141 passed）；pre-commit 全过（ruff lint/format、pyright、事件循环阻塞检查等 10 项）。
+
+## 2026-12-10 修复：超长单行 chunk 导致全量建索引被 embedding 400 中止
+
+- **缺陷**：`chunking._split_by_max_chars` 对「单行超过 max_chars」的行（minified 产物、lockfile 等一行几万字符的文件）不切分、整行独占一个块；该块送 SiliconFlow bge-m3 嵌入时超过单条输入 token 上限（8192），返回 400（code=20015），`EmbeddingError` 使整个全量构建中止。实测 OpenClaw（5 万文件）两次全量构建分别于 17:46 与 18:01:25 因此失败。
+- **修复**：① 超长单行按 `max_chars` 字符窗口硬切分为多个共享同一行号的块，不再产生超限正文；`_drop_duplicate_starts` 同步改为按 `chunk_id` 去重（真重复才丢弃），避免同起始行的多个窗口被误删。② `manager._upsert_vectors` 增加防御：超过 `MAX_EMBED_CHARS=24000` 的块跳过嵌入并记 warning（不阻塞构建，向量路缺该块可接受），嵌入失败冒泡时错误消息带上 `relpath`。③ `vector.py` 4xx 报错包含响应 body（原只取 reason_phrase，SiliconFlow 的错误码在 body 里，排障不可见）。
+- **分支**：`fix/embed-oversized-chunk`（从 `develop` 拉出）。
+- **门禁**：`pytest tests/sdk/retrieval/`（203 passed，含新增 4 例：超长单行硬切分、4xx 含 body、超长块跳过不阻塞、失败带 relpath）；ruff check/format 通过；pre-commit 通过（manager.py:1707 的 LLMEmbedder 协议 pyright 报错为 develop 既有问题，非本次引入）。

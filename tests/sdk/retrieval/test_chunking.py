@@ -36,7 +36,7 @@ def test_python_symbol_chunking_line_numbers() -> None:
     assert by_start[1].symbol is None
     assert (by_start[1].start_line, by_start[1].end_line) == (1, 2)
 
-    # 行号升序、无重复起始行，且 chunk_id 与公式一致。
+    # 行号升序、无重复块，且 chunk_id 与公式一致。
     starts = [chunk.start_line for chunk in chunks]
     assert starts == sorted(starts)
     assert len(starts) == len(set(starts))
@@ -107,3 +107,19 @@ def test_non_python_window_and_stable_chunk_id() -> None:
     assert chunk.chunk_id == make_chunk_id("docs/notes.txt", 1, 60, chunk.body)
     # DEFAULT_MAX_CHARS 只是默认参数，未超出时不触发额外拆块。
     assert DEFAULT_MAX_CHARS > 0
+
+
+def test_single_overlong_line_hard_split() -> None:
+    """超长单行（minified 产物、lockfile）按 max_chars 硬切分，不产生超限块。"""
+    line = "".join(f"{i:04d}" + "y" * 146 for i in range(32)) + "z" * 8
+    source = line + '\nprint("ok")\n'
+    chunks = chunk_file("pkg/bundle.min.js", source, max_chars=1500)
+
+    assert all(len(c.body) <= 1500 for c in chunks)
+    line1 = [c for c in chunks if c.start_line == 1]
+    assert len(line1) == 4
+    assert all(c.end_line == 1 for c in line1)
+    joined = "".join(c.body for c in line1)
+    assert joined == line
+    assert len(line1[0].body) == 1500
+    assert len({c.chunk_id for c in line1}) == 4
