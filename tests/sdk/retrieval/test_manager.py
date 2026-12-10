@@ -545,3 +545,19 @@ def test_status_does_not_enumerate_candidates(
         assert calls["n"] == 0
     finally:
         instance.close()
+
+
+def test_status_survives_closed_bundle(repo: Path) -> None:
+    """索引连接被关闭/重开后 status 仍可返回，不抛「文件清单已关闭」。
+
+    构建 ``_reset_indexes`` 会关闭并重开 ``self._bundle``；若 status 轻量路径
+    仍读该连接，构建期间的轮询就会 500「文件清单已关闭」。
+    """
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        instance._close_bundle(instance._bundle)
+        status = instance.status()
+        assert status.state == "absent"
+        assert status.files_total == 0
+    finally:
+        instance.close()
