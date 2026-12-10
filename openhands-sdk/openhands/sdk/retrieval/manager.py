@@ -1277,14 +1277,17 @@ class IndexManager:
         ``status`` 会被前端高频轮询；旧实现每次调用都 ``enumerate_files``
         全量扫描数万文件并持锁约 40 秒，多个轮询互相排队后表现为
         ``index busy`` / 页面持续报错。候选总数改用 manifest 已落盘统计，
-        已索引数取 filelist 计数，全部为毫秒级读取。
+        已索引数取 manifest 落盘统计，全部为毫秒级读取且不碰索引数据库连接
+        （构建 ``_reset_indexes`` 会关闭/重开连接，读 ``self._bundle`` 会抛
+        「文件清单已关闭」）。
         """
         manifest = load_manifest(self._manifest_path)
-        files_indexed = self._bundle.fh.count()
         if manifest is not None:
-            files_total = max(manifest.stats.files_total, files_indexed)
+            files_total = manifest.stats.files_total
+            files_indexed = manifest.stats.files_indexed
         else:
-            files_total = files_indexed
+            files_total = 0
+            files_indexed = 0
         files_pending = max(0, files_total - files_indexed)
         head, _ = self._current_identity()
         head_changed = (

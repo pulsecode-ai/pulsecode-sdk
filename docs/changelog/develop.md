@@ -195,3 +195,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：新增 `_build_status_light()`，候选总数取 manifest 已落盘 `stats.files_total`、已索引数取 filelist 计数、跳过数记 0，全部毫秒级读取；`status()` 慢路径改调它，不再枚举。
 - **分支**：`fix/index-status-light-no-enumerate`（从 `develop` 拉出）。
 - **验收**：新增 `test_status_does_not_enumerate_candidates`（monkeypatch enumerate_files，断言 status 零枚举）；`pytest tests/sdk/retrieval` **205 passed**；ruff check/format 通过。
+
+## 2026-12-10 修复：status 轻量路径不碰已关闭的索引连接
+
+- **缺陷**：上一版把 status 慢路径改为读 manifest 统计时，仍调用了 `self._bundle.fh.count()`。构建 `_reset_indexes()` 会关闭/重开 bundle，导致 status 查询拿到已关闭的 `filelist.db` 句柄，报 `文件清单已关闭`（error_id ddab125cff784269b8c1430fde2b7236），构建期页面 500。
+- **修复**：`_build_status_light()` 的 files_total/files_indexed 全部改取 manifest 落盘统计（构建成功才写、任何时候可读），彻底不碰索引数据库连接；无 manifest 时均记 0。
+- **分支**：`fix/index-status-no-closed-bundle`（从 `develop` 拉出）。
+- **验收**：新增 `test_status_survives_closed_bundle`（关闭 bundle 后 status 仍返回 absent、不抛）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **224 passed**；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有的 LLMEmbedder 协议 pyright 报错）。
