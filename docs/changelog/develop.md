@@ -175,3 +175,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：① 超长单行按 `max_chars` 字符窗口硬切分为多个共享同一行号的块，不再产生超限正文；`_drop_duplicate_starts` 同步改为按 `chunk_id` 去重（真重复才丢弃），避免同起始行的多个窗口被误删。② `manager._upsert_vectors` 增加防御：超过 `MAX_EMBED_CHARS=24000` 的块跳过嵌入并记 warning（不阻塞构建，向量路缺该块可接受），嵌入失败冒泡时错误消息带上 `relpath`。③ `vector.py` 4xx 报错包含响应 body（原只取 reason_phrase，SiliconFlow 的错误码在 body 里，排障不可见）。
 - **分支**：`fix/embed-oversized-chunk`（从 `develop` 拉出）。
 - **门禁**：`pytest tests/sdk/retrieval/`（203 passed，含新增 4 例：超长单行硬切分、4xx 含 body、超长块跳过不阻塞、失败带 relpath）；ruff check/format 通过；pre-commit 通过（manager.py:1707 的 LLMEmbedder 协议 pyright 报错为 develop 既有问题，非本次引入）。
+
+## 2026-12-10 修复：构建期撞锁无限等待拖死索引 API（status/resolve 全挂）
+
+- **缺陷**：`IndexManager._guard()` 的进程内 RLock `acquire()` 无超时。一次全量建索引（OpenClaw 5 万文件，数小时）持有 guard 期间，任何撞上的第二次 ensure/rebuild/update 会永久阻塞；agent-server 的 `IndexService` 执行池默认只有 2 个 worker，一个构建 + 一个被无限阻塞的调用就能把整个池占死，导致 status/resolve 全部排队超时，前端「内部出错，请重试」并伴随构建期索引可观测性归零。实测两次全量构建均因此被拖停（20:03 与 19:30 两轮，chroma 零写入 + status/resolve 双超时）。
+- **修复**：① `_guard()` 改为有界等待 `GUARD_WAIT_SECONDS=5.0`，超时快抛「索引正在构建中」而非无限排队（持锁线程的重入不受影响）；② `IndexService` 默认 worker 数 2 → 8，构建只占其一，只读端点始终有余量。
+- **验证**：新增 `test_second_ensure_fails_fast_while_building`（gated 构建 + 第二线程 ensure 5s 内抛错）；`pytest tests/sdk/retrieval + test_index_service_background + test_index_router` **221 passed**；ruff check/format、pre-commit 全过。

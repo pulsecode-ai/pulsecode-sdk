@@ -135,6 +135,8 @@ def _command_excerpt(command: str | None, limit: int = 120) -> str:
 
 
 LOCK_TIMEOUT_SECONDS = 30.0
+# 非持锁线程等待 _guard() 的上限；构建期间撞锁的调用快失败而非无限排队。
+GUARD_WAIT_SECONDS = 5.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
 STALE_REFRESH_DEBOUNCE_SECONDS = 0.2
 
@@ -1677,10 +1679,17 @@ class IndexManager:
 
     @contextmanager
     def _guard(self) -> Iterator[None]:
-        """可重入的进程内锁 + 跨进程 ``filelock``。"""
-        with self._process_lock:
-            depth = self._tls.depth
-            acquired = False
+        """可重入的进程内锁 + 跨进程 ``filelock``。
+
+        非持锁线程最多等待 ``GUARD_WAIT_SECONDS``。一次全量构建可能持续数小时，
+        无限等待会把 agent-server 的执行线程池逐个占死，连带拖垮 status/resolve
+        等只读端点；超时后快抛「索引正忙」，由调用方决定重试节奏。
+        """
+        if not self._process_lock.acquire(timeout=GUARD_WAIT_SECONDS):
+            raise RuntimeError("索引正在构建中，请稍后再试（index busy）")
+        depth = self._tls.depth
+        acquired = False
+        try:
             if depth == 0:
                 self._file_lock.acquire()
                 acquired = True
@@ -1691,6 +1700,8 @@ class IndexManager:
                 self._tls.depth = depth
                 if acquired:
                     self._file_lock.release()
+        finally:
+            self._process_lock.release()
 
 
 # ----------------------------------------------------------------------
