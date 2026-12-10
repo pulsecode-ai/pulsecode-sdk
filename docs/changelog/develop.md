@@ -188,3 +188,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：新增进程级 `_BUILD_REGISTRY`（按规范化项目根登记的 `_BuildProgress`，含 owner/首建标记/开始时间/文件总数/已处理数）。`_begin_build/_set_build_total/_advance_build_progress/_end_build/close` 同步维护登记项（owner 校验防误删）；`_building_status()` 优先读登记表，任何实例的 status 都能毫秒级返回 building 快照与实时进度，不再持锁、不再全量枚举。
 - **分支**：`fix/index-status-shared-build-progress`（从 `develop` 拉出）。
 - **验收**：新增 `test_status_sees_build_progress_from_other_instance`（同根双实例、模拟构建进度、另一实例 status 毫秒返回 building 与 50000/2 进度；修复前会因 index busy 失败）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **222 passed**；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有的 LLMEmbedder 协议 pyright 报错）。
+
+## 2026-12-10 修复：status 慢路径去全量枚举（消除轮询雪崩）
+
+- **缺陷**：非构建期的 `status()` 每次调用都 `_build_status(None)` → `enumerate_files()` 全量枚举候选文件（OpenClaw 5 万文件约 40 秒），并全程持有 guard 锁。前端对 building 状态每 2 秒轮询，多个请求互相等锁，5 秒超时后返回 `index busy`，页面持续报错；该雪崩还会占满执行池，令后台 ensure 撞锁失败、构建无法启动。
+- **修复**：新增 `_build_status_light()`，候选总数取 manifest 已落盘 `stats.files_total`、已索引数取 filelist 计数、跳过数记 0，全部毫秒级读取；`status()` 慢路径改调它，不再枚举。
+- **分支**：`fix/index-status-light-no-enumerate`（从 `develop` 拉出）。
+- **验收**：新增 `test_status_does_not_enumerate_candidates`（monkeypatch enumerate_files，断言 status 零枚举）；`pytest tests/sdk/retrieval` **205 passed**；ruff check/format 通过。

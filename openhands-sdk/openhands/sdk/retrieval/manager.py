@@ -1269,7 +1269,71 @@ class IndexManager:
             return building
         with self._guard():
             self._require_open()
-            return self._build_status(None)
+            return self._build_status_light()
+
+    def _build_status_light(self) -> IndexStatus:
+        """非构建期的轻量状态快照：不枚举候选文件。
+
+        ``status`` 会被前端高频轮询；旧实现每次调用都 ``enumerate_files``
+        全量扫描数万文件并持锁约 40 秒，多个轮询互相排队后表现为
+        ``index busy`` / 页面持续报错。候选总数改用 manifest 已落盘统计，
+        已索引数取 filelist 计数，全部为毫秒级读取。
+        """
+        manifest = load_manifest(self._manifest_path)
+        files_indexed = self._bundle.fh.count()
+        if manifest is not None:
+            files_total = max(manifest.stats.files_total, files_indexed)
+        else:
+            files_total = files_indexed
+        files_pending = max(0, files_total - files_indexed)
+        head, _ = self._current_identity()
+        head_changed = (
+            manifest is not None
+            and manifest.git_head is not None
+            and head is not None
+            and manifest.git_head != head
+        )
+        if self._rebuilding:
+            state = IndexState.BUILDING.value
+        elif manifest is None:
+            state = IndexState.ABSENT.value
+        elif self._last_error is not None:
+            state = IndexState.ERROR.value
+        elif files_pending > 0:
+            state = IndexState.STALE.value
+        else:
+            state = IndexState.READY.value
+        return IndexStatus(
+            workspace=str(self._working_dir),
+            project_root=str(self._project_root.root),
+            mode=self._project_root.mode,
+            state=state,
+            files_total=files_total,
+            files_indexed=files_indexed,
+            files_pending=files_pending,
+            files_skipped=0,
+            size_bytes=_dir_size(self._active_dir),
+            schema_version=(
+                manifest.schema_version if manifest is not None else SCHEMA_VERSION
+            ),
+            algo_version=(
+                manifest.algo_version if manifest is not None else ALGO_VERSION
+            ),
+            embedding_model=(
+                manifest.embedding_model
+                if manifest is not None
+                else self._embedding_model_name()
+            ),
+            channels=(
+                manifest.channels.model_dump()
+                if manifest is not None
+                else ChannelStates().model_dump()
+            ),
+            gitignore=self._gitignore,
+            updated_at=manifest.updated_at if manifest is not None else "",
+            last_error=self._last_error,
+            head_changed=head_changed,
+        )
 
     def _building_status(self) -> IndexStatus | None:
         """构建中返回轻量状态快照；跨实例可见，未构建或已关闭时为 ``None``。

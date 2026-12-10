@@ -520,3 +520,28 @@ def test_status_sees_build_progress_from_other_instance(repo: Path) -> None:
         builder._end_build()
         builder.close()
         observer.close()
+
+
+def test_status_does_not_enumerate_candidates(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非构建期的 status 不得全量枚举候选文件。
+
+    旧实现每次 status 都 enumerate 全量文件（数万文件约 40 秒并持锁），
+    前端高频轮询互相排队后表现为 index busy / 页面持续报错。
+    """
+    calls = {"n": 0}
+    original = manager_module.enumerate_files
+
+    def spy(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(manager_module, "enumerate_files", spy)
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        status = instance.status()
+        assert status.state == "absent"
+        assert calls["n"] == 0
+    finally:
+        instance.close()
