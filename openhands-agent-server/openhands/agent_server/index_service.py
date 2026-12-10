@@ -76,7 +76,9 @@ def _io_error(exc: BaseException) -> OperationFailed:
 class IndexService:
     """按项目根缓存管理器，并把阻塞的索引操作放到专用线程池。"""
 
-    def __init__(self, *, max_workers: int = 2) -> None:
+    # 2 个 worker 时一次全量构建就能占死一半执行池，任何撞锁调用都会
+    # 让 status/resolve 等只读端点整体排队；8 个 worker 给只读端点留余量。
+    def __init__(self, *, max_workers: int = 8) -> None:
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="retrieval-index"
         )

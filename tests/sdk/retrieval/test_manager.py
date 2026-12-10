@@ -465,3 +465,28 @@ def test_upsert_vectors_error_includes_relpath(repo: Path) -> None:
             instance._upsert_vectors(instance._bundle, "alpha.py", [chunk])
     finally:
         instance.close()
+
+
+def test_second_ensure_fails_fast_while_building(repo: Path) -> None:
+    """构建持锁期间，另一线程的 ensure 快抛「索引正忙」而不是无限排队。
+
+    无限等待会永久占死 agent-server 的执行线程池，把 status/resolve 等
+    只读端点一并拖垮。
+    """
+    import time
+
+    embedder = _GatedEmbedder()
+    instance = IndexManager.open(repo, vector_backend="memory", embedder=embedder)
+    build = threading.Thread(target=instance.ensure, daemon=True)
+    try:
+        build.start()
+        assert embedder.entered.wait(10), "构建未在预期时间内开始"
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="索引正在构建中"):
+            instance.ensure()
+        assert time.monotonic() - started < 15
+    finally:
+        embedder.unblock()
+        build.join(10)
+        instance.close()
+    assert not build.is_alive()
