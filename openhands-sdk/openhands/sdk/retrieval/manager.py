@@ -545,7 +545,11 @@ class IndexManager:
                 self._last_error = str(exc)
                 error = self._last_error
                 logger.exception("ensure 失败：root=%s", self._project_root.root)
-            status = self._build_status(enumeration)
+            status = (
+                self._build_status(enumeration)
+                if enumeration is not None
+                else self._build_status_light()
+            )
         recorded = _should_record_index_maintenance(
             error=error, rebuilt=rebuilt, result=result
         )
@@ -1267,9 +1271,10 @@ class IndexManager:
         building = self._building_status()
         if building is not None:
             return building
-        with self._guard():
-            self._require_open()
-            return self._build_status_light()
+        # 只读快照不持写锁：构建线程持锁数小时，status 若排队等锁就必然
+        # 5 秒超时（index busy）。读 manifest/目录不依赖数据库连接，可并发。
+        self._require_open()
+        return self._build_status_light()
 
     def _build_status_light(self) -> IndexStatus:
         """非构建期的轻量状态快照：不枚举候选文件。

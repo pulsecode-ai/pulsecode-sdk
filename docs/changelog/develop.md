@@ -202,3 +202,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：`_build_status_light()` 的 files_total/files_indexed 全部改取 manifest 落盘统计（构建成功才写、任何时候可读），彻底不碰索引数据库连接；无 manifest 时均记 0。
 - **分支**：`fix/index-status-no-closed-bundle`（从 `develop` 拉出）。
 - **验收**：新增 `test_status_survives_closed_bundle`（关闭 bundle 后 status 仍返回 absent、不抛）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **224 passed**；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有的 LLMEmbedder 协议 pyright 报错）。
+
+## 2026-12-10 修复：status 不再等待构建锁（彻底消除 index busy）
+
+- **缺陷**：`status()` 在 `_building_status()` 未命中（构建在别的实例/时序窗口）时仍 `with self._guard()` 抢锁。构建线程持锁数小时，status 必然 5 秒超时返回 500 `index busy`；实测构建跑到 600+ 文件时前端 status 轮询即触发该错误（error_id 38aa498e50c14f4ca93a0071cb8b8197，堆栈 manager.py:1270 → _guard:1818）。
+- **修复**：① status 快照改为**完全不持写锁**——只读 manifest/目录，不碰数据库连接，永久毫秒返回；② `ensure()` 失败/收尾分支的 `_build_status(None)` 改为 `_build_status_light()`，消除「构建失败后在全量枚举（约 40 秒）期间持锁」的隐性窗口。
+- **分支**：`fix/index-status-no-guard`（从 `develop` 拉出）。
+- **验收**：新增 `test_status_never_waits_for_build_lock`（另一线程持有 `_process_lock` 时 status <3s 返回、不抛错）；`pytest tests/sdk/retrieval` **208 passed**；ruff check/format 通过。
