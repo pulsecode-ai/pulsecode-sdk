@@ -416,3 +416,52 @@ def test_rebuild_is_not_reported_as_first_build(repo: Path) -> None:
             embedder.unblock()
             thread.join(30)
         assert not thread.is_alive()
+
+
+def test_upsert_vectors_skips_oversized_chunks(repo: Path) -> None:
+    """超过嵌入输入上限的块被跳过且不阻塞构建，其余块正常嵌入。"""
+    from openhands.sdk.retrieval.chunking import Chunk
+    from openhands.sdk.retrieval.manager import MAX_EMBED_CHARS
+
+    oversized = Chunk(
+        relpath="big.js",
+        start_line=1,
+        end_line=1,
+        body="x" * (MAX_EMBED_CHARS + 1),
+        chunk_id="oversized",
+    )
+    normal = Chunk(
+        relpath="big.js", start_line=2, end_line=2, body="tiny", chunk_id="normal"
+    )
+    seen: list[list[str]] = []
+
+    class _SpyEmbedder(_ZeroEmbedder):
+        def embed(self, texts: Sequence[str]) -> list[list[float]]:
+            seen.append(list(texts))
+            return super().embed(texts)
+
+    instance = IndexManager.open(repo, vector_backend="memory", embedder=_SpyEmbedder())
+    try:
+        instance.ensure()
+        seen.clear()
+        instance._upsert_vectors(instance._bundle, "big.js", [oversized, normal])
+        assert seen == [["tiny"]]
+    finally:
+        instance.close()
+
+
+def test_upsert_vectors_error_includes_relpath(repo: Path) -> None:
+    """嵌入失败冒泡时错误消息带上文件路径，便于定位肇事文件。"""
+    from openhands.sdk.retrieval.chunking import Chunk
+
+    chunk = Chunk(
+        relpath="alpha.py", start_line=1, end_line=1, body="needle", chunk_id="c1"
+    )
+    instance = IndexManager.open(
+        repo, vector_backend="memory", embedder=_FailingEmbedder()
+    )
+    try:
+        with pytest.raises(EmbeddingError, match="alpha.py"):
+            instance._upsert_vectors(instance._bundle, "alpha.py", [chunk])
+    finally:
+        instance.close()
