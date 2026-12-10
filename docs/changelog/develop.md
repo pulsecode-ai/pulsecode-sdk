@@ -181,3 +181,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **缺陷**：`IndexManager._guard()` 的进程内 RLock `acquire()` 无超时。一次全量建索引（OpenClaw 5 万文件，数小时）持有 guard 期间，任何撞上的第二次 ensure/rebuild/update 会永久阻塞；agent-server 的 `IndexService` 执行池默认只有 2 个 worker，一个构建 + 一个被无限阻塞的调用就能把整个池占死，导致 status/resolve 全部排队超时，前端「内部出错，请重试」并伴随构建期索引可观测性归零。实测两次全量构建均因此被拖停（20:03 与 19:30 两轮，chroma 零写入 + status/resolve 双超时）。
 - **修复**：① `_guard()` 改为有界等待 `GUARD_WAIT_SECONDS=5.0`，超时快抛「索引正在构建中」而非无限排队（持锁线程的重入不受影响）；② `IndexService` 默认 worker 数 2 → 8，构建只占其一，只读端点始终有余量。
 - **验证**：新增 `test_second_ensure_fails_fast_while_building`（gated 构建 + 第二线程 ensure 5s 内抛错）；`pytest tests/sdk/retrieval + test_index_service_background + test_index_router` **221 passed**；ruff check/format、pre-commit 全过。
+
+## 2026-12-10 修复：status 跨实例可见构建进度（进程级构建登记表）
+
+- **缺陷**：构建进度（_building/files_total/files_indexed/building_since）原本是 `IndexManager` 实例字段。构建由实例 A 发起时，设置页 status 查询命中的实例 B 看不到 `_building=True`，于是退到「持锁 + 全量枚举 5 万文件约 40 秒」的慢路径；前端每 2 秒轮询直接把执行池拖入雪崩，构建期页面持续 500「index busy」且看不到 100/200/300 进度。
+- **修复**：新增进程级 `_BUILD_REGISTRY`（按规范化项目根登记的 `_BuildProgress`，含 owner/首建标记/开始时间/文件总数/已处理数）。`_begin_build/_set_build_total/_advance_build_progress/_end_build/close` 同步维护登记项（owner 校验防误删）；`_building_status()` 优先读登记表，任何实例的 status 都能毫秒级返回 building 快照与实时进度，不再持锁、不再全量枚举。
+- **分支**：`fix/index-status-shared-build-progress`（从 `develop` 拉出）。
+- **验收**：新增 `test_status_sees_build_progress_from_other_instance`（同根双实例、模拟构建进度、另一实例 status 毫秒返回 building 与 50000/2 进度；修复前会因 index busy 失败）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **222 passed**；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有的 LLMEmbedder 协议 pyright 报错）。
