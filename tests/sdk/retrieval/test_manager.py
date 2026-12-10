@@ -490,3 +490,33 @@ def test_second_ensure_fails_fast_while_building(repo: Path) -> None:
         build.join(10)
         instance.close()
     assert not build.is_alive()
+
+
+def test_status_sees_build_progress_from_other_instance(repo: Path) -> None:
+    """构建进度经进程级登记表共享：同根另一实例的 status 也能拿到 building。
+
+    修复前该实例的 ``_building`` 为 False，status 只能退到慢路径（持锁 +
+    全量枚举），构建期表现为 5 秒 index busy / 40 秒雪崩；修复后直接返回
+    登记表里的 building 快照与进度。
+    """
+    import time
+
+    builder = IndexManager.open(repo, vector_backend="memory")
+    observer = IndexManager.open(repo, vector_backend="memory")
+    try:
+        builder._begin_build(first=True)
+        builder._set_build_total(50000)
+        builder._advance_build_progress()
+        builder._advance_build_progress()
+        started = time.monotonic()
+        status = observer.status()
+        elapsed = time.monotonic() - started
+        assert status.state == "building"
+        assert status.files_total == 50000
+        assert status.files_indexed == 2
+        assert status.building_since
+        assert elapsed < 2
+    finally:
+        builder._end_build()
+        builder.close()
+        observer.close()

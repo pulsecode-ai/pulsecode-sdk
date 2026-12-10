@@ -147,6 +147,23 @@ class _ThreadState(threading.local):
     depth: int = 0
 
 
+@dataclass
+class _BuildProgress:
+    """进程级构建进度登记项：同一项目根的所有 ``IndexManager`` 实例共享。"""
+
+    owner: int
+    first_build: bool
+    building_since: str
+    files_total: int = 0
+    files_indexed: int = 0
+
+
+# 构建进度按规范化项目根登记，使 status 查询无论命中哪个实例都能毫秒级
+# 返回 building 快照，而不是退到「持锁 + 全量枚举」的慢路径。
+_BUILD_REGISTRY: dict[str, _BuildProgress] = {}
+_BUILD_REGISTRY_LOCK = threading.Lock()
+
+
 SNIPPET_SCAN_CHARS = 2000
 # 切换成功后保留的旧版本目录数（当前版本之外），便于回滚与惰性清理。
 _KEEP_PREVIOUS_VERSIONS = 1
@@ -420,6 +437,7 @@ class IndexManager:
         self._building_since: str | None = None
         self._build_files_total = 0
         self._build_files_indexed = 0
+        self._build_key = os.path.normcase(str(self._project_root.root))
         self._closed = False
         self._last_error: str | None = None
         self._vector_pending = 0
@@ -493,6 +511,10 @@ class IndexManager:
             self._cancel_event.set()
             self._close_bundle(self._bundle)
             self._closed = True
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                _BUILD_REGISTRY.pop(self._build_key, None)
 
     # ------------------------------------------------------------------
     # ensure / update
@@ -1250,14 +1272,34 @@ class IndexManager:
             return self._build_status(None)
 
     def _building_status(self) -> IndexStatus | None:
-        """构建中返回轻量状态快照；未构建或已关闭时返回 ``None``。"""
-        with self._build_lock:
-            if not self._building or self._closed:
-                return None
-            first_build = self._first_build
-            building_since = self._building_since or ""
-            files_total = self._build_files_total
-            files_indexed = self._build_files_indexed
+        """构建中返回轻量状态快照；跨实例可见，未构建或已关闭时为 ``None``。
+
+        进度优先取进程级登记表：构建由任一实例发起时，其余实例（含设置页
+        status 查询新建的那个）都能立即看到 building 进度，不必退到
+        「持锁 + 全量枚举」的慢路径。
+        """
+        progress: _BuildProgress | None = None
+        first_build = False
+        building_since = ""
+        files_total = 0
+        files_indexed = 0
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None:
+                first_build = progress.first_build
+                building_since = progress.building_since
+                files_total = progress.files_total
+                files_indexed = progress.files_indexed
+        if progress is None:
+            with self._build_lock:
+                if not self._building or self._closed:
+                    return None
+                first_build = self._first_build
+                building_since = self._building_since or ""
+                files_total = self._build_files_total
+                files_indexed = self._build_files_indexed
+        elif self._closed:
+            return None
         return IndexStatus(
             workspace=str(self._working_dir),
             project_root=str(self._project_root.root),
@@ -1283,33 +1325,53 @@ class IndexManager:
 
     def _begin_build(self, *, first: bool) -> None:
         """标记一次全量构建开始；``first`` 表示没有任何既有清单。"""
+        building_since = _utc_now()
         with self._build_lock:
             self._building = True
             self._first_build = first
-            self._building_since = _utc_now()
+            self._building_since = building_since
             self._build_files_total = 0
             self._build_files_indexed = 0
+        with _BUILD_REGISTRY_LOCK:
+            _BUILD_REGISTRY[self._build_key] = _BuildProgress(
+                owner=id(self), first_build=first, building_since=building_since
+            )
 
     def _set_build_total(self, total: int) -> None:
         """记录本次全量构建的候选文件总数。"""
         with self._build_lock:
-            if self._building:
-                self._build_files_total = total
+            if not self._building:
+                return
+            self._build_files_total = total
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                progress.files_total = total
 
     def _advance_build_progress(self) -> None:
         """推进构建进度；非构建期（增量更新）不做任何事。"""
         with self._build_lock:
-            if self._building:
-                self._build_files_indexed += 1
+            if not self._building:
+                return
+            self._build_files_indexed += 1
+            indexed = self._build_files_indexed
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                progress.files_indexed = indexed
 
     def _end_build(self) -> None:
-        """清除构建期标记。"""
+        """清除构建期标记与进程级登记项。"""
         with self._build_lock:
             self._building = False
             self._first_build = False
             self._building_since = None
             self._build_files_total = 0
             self._build_files_indexed = 0
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                _BUILD_REGISTRY.pop(self._build_key, None)
 
     def _build_status(self, enumeration: EnumerationResult | None) -> IndexStatus:
         """构造状态快照；``enumeration`` 非空时复用同一次全量枚举结果。"""
