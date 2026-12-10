@@ -561,3 +561,35 @@ def test_status_survives_closed_bundle(repo: Path) -> None:
         assert status.files_total == 0
     finally:
         instance.close()
+
+
+def test_status_never_waits_for_build_lock(repo: Path) -> None:
+    """构建持锁期间 status 仍须立即返回，不得等锁超时（index busy）。
+
+    构建线程会持有进程锁数小时；status 是只读接口，必须绕开该锁。
+    """
+    import time
+
+    instance = IndexManager.open(repo, vector_backend="memory")
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        instance._process_lock.acquire()
+        holding.set()
+        release.wait(10)
+        instance._process_lock.release()
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    try:
+        holder.start()
+        assert holding.wait(5)
+        started = time.monotonic()
+        status = instance.status()
+        elapsed = time.monotonic() - started
+        assert status.state in {"absent", "stale", "ready"}
+        assert elapsed < 3
+    finally:
+        release.set()
+        holder.join(5)
+        instance.close()
