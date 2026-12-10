@@ -471,3 +471,88 @@ def test_add_workspace_parents_does_not_trigger_index(client_with_index):
 
     assert response.status_code == 200
     assert service.calls == []
+
+
+# ── Auto git init on registration ────────────────────────────────────────
+#
+# A workspace directory that has never been `git init`-ed must be turned
+# into a repo at registration time, before the first index build, so the
+# retrieval index enumerates via `git ls-files` and respects `.gitignore`
+# instead of falling back to a full `os.walk`.
+
+
+def test_add_workspaces_git_inits_existing_non_repo_directory(client_with_index):
+    client, service = client_with_index
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        workspace_path = Path(tmpdir) / "plain-project"
+        workspace_path.mkdir()
+
+        response = client.post(
+            "/api/workspaces",
+            json={
+                "workspaces": [
+                    {
+                        "id": str(workspace_path),
+                        "name": "plain",
+                        "path": str(workspace_path),
+                    }
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        assert (workspace_path / ".git").is_dir()
+        assert [call[0] for call in service.calls] == [str(workspace_path)]
+
+
+def test_add_workspaces_keeps_existing_git_repository_intact(client_with_index):
+    client, _ = client_with_index
+
+    from openhands.sdk.git.utils import run_git_command
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo_path = Path(tmpdir) / "already-repo"
+        repo_path.mkdir()
+        run_git_command(["git", "init"], repo_path)
+        before = (repo_path / ".git" / "HEAD").stat().st_mtime_ns
+
+        response = client.post(
+            "/api/workspaces",
+            json={
+                "workspaces": [
+                    {"id": str(repo_path), "name": "repo", "path": str(repo_path)}
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        assert (repo_path / ".git" / "HEAD").exists()
+        assert (repo_path / ".git" / "HEAD").stat().st_mtime_ns == before
+
+
+def test_add_workspaces_does_not_init_missing_directory(client_with_index):
+    """A typo'd/nonexistent path must stay inert: no directory created,
+    no `.git` spawned, registration still succeeds (ensure_background
+    skips it the same way)."""
+    client, service = client_with_index
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        missing_path = Path(tmpdir) / "does-not-exist"
+
+        response = client.post(
+            "/api/workspaces",
+            json={
+                "workspaces": [
+                    {
+                        "id": str(missing_path),
+                        "name": "missing",
+                        "path": str(missing_path),
+                    }
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        assert not missing_path.exists()
+        assert [call[0] for call in service.calls] == [str(missing_path)]

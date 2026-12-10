@@ -6,6 +6,7 @@ each browser's localStorage so that every client connected to the same
 agent-server sees the same list.
 """
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
@@ -20,6 +21,7 @@ from openhands.agent_server.persistence import (
     WorkspaceParentItem,
     run_store,
 )
+from openhands.agent_server.workspace_git import ensure_git_repository
 from openhands.sdk.errors import Conflict, NotFound, OperationFailed
 from openhands.sdk.logger import get_logger
 
@@ -100,9 +102,12 @@ async def add_workspaces(
 ) -> WorkspacesListResponse:
     """Append workspaces to the saved list. Idempotent — dedupes by ``path``.
 
-    After a successful save, each requested workspace starts a background
-    first-time index build. The response returns immediately; manifest-based
-    idempotency means already-indexed workspaces are a fast no-op.
+    Before the background first-time index build kicks off, each existing
+    workspace directory that is not yet a git repository is `git init`-ed so
+    the index enumerates via `git ls-files` and respects `.gitignore` from
+    the very first build (instead of falling back to a full walk).
+    The response returns immediately; manifest-based idempotency means
+    already-indexed workspaces are a fast no-op.
     """
 
     def apply(current: PersistedWorkspaces) -> PersistedWorkspaces:
@@ -135,6 +140,10 @@ async def add_workspaces(
         item.path for item in (*updated.workspaces, *updated.workspace_parents)
     ]
     for workspace in payload.workspaces:
+        # ensure_git_repository skips missing directories (mirroring
+        # ensure_background) and only warns on failure — registration of a
+        # typo'd path or a host without git must stay inert.
+        await asyncio.to_thread(ensure_git_repository, workspace.path)
         index_service.ensure_background(workspace.path, registered=registered)
 
     return _to_response(updated)

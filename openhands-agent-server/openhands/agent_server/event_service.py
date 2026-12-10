@@ -1,6 +1,5 @@
 import asyncio
 import contextvars
-import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
@@ -38,6 +37,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
+from openhands.agent_server.workspace_git import ensure_git_repository
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
@@ -104,8 +104,6 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
-from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
-from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
@@ -131,7 +129,6 @@ MCP_STARTUP_BUDGET_SECONDS = 1.0
 logger = get_logger(__name__)
 
 _T = TypeVar("_T")
-_GIT_INIT_LOCK = threading.Lock()
 
 
 def _without_skill_bodies(
@@ -1340,31 +1337,9 @@ class EventService:
 
         The /api/git/changes endpoint expects a real repository to compute
         changes against; without this, agent-created files never appear in
-        the Changes tab. We only run `git init` (no commit) — empty repos
-        are handled by `get_valid_ref()` via GIT_EMPTY_TREE_HASH, and
-        untracked files surface through `git ls-files --others`.
+        the Changes tab.
         """
-        working_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            validate_git_repository(working_dir)
-            return  # already a repo
-        except GitRepositoryError:
-            logger.debug(
-                "Workspace %s is not a git repository; running `git init`",
-                working_dir,
-            )
-
-        try:
-            # Conversations starting on the same new directory would otherwise
-            # race on .git/config.lock; a repeated `git init` is harmless.
-            with _GIT_INIT_LOCK:
-                run_git_command(["git", "init"], working_dir)
-        except GitCommandError as e:
-            # Don't block conversation startup if git is missing or init
-            # fails — the git router is defensive and will return [] anyway.
-            logger.warning(
-                "Failed to initialize git repository at %s: %s", working_dir, e
-            )
+        ensure_git_repository(working_dir, create=True)
 
     async def start(self):
         # Store the main event loop for cross-thread communication
