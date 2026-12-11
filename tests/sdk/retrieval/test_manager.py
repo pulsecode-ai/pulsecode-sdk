@@ -748,3 +748,40 @@ def test_checkpoint_interval_adapts_to_project_size() -> None:
     assert instance._checkpoint_every(500) == 200
     assert instance._checkpoint_every(4999) == 200
     assert instance._checkpoint_every(5000) == 500
+
+
+def test_building_status_exposes_phase(repo: Path) -> None:
+    """构建期 status 输出阶段，非构建期 phase 为空。"""
+    instance = IndexManager.open(
+        repo, vector_backend="memory", embedder=_ZeroEmbedder()
+    )
+    try:
+        instance._begin_build(first=False)
+        instance._set_build_phase("hashing")
+        assert instance.status().phase == "hashing"
+        instance._set_build_phase("embedding")
+        instance._advance_build_progress()
+        status = instance.status()
+        assert status.phase == "embedding"
+        assert status.files_indexed == 1
+        instance._end_build()
+        assert instance.status().phase is None
+    finally:
+        instance.close()
+
+
+def test_status_phase_is_embedding_during_gated_build(repo: Path) -> None:
+    """构建卡在嵌入阶段时，另一请求也能看到 phase=embedding。"""
+    embedder = _GatedEmbedder()
+    instance = IndexManager.open(repo, vector_backend="memory", embedder=embedder)
+    build = threading.Thread(target=instance.ensure, daemon=True)
+    try:
+        build.start()
+        assert embedder.entered.wait(10)
+        status = instance.status()
+        assert status.state == "building"
+        assert status.phase == "embedding"
+    finally:
+        embedder.unblock()
+        build.join(10)
+        instance.close()
