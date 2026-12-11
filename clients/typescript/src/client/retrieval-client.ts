@@ -37,6 +37,8 @@ export interface RetrievalIndexStatus {
   first_build?: boolean;
   /** ISO timestamp of the in-flight build start; `null` when idle. */
   building_since?: string | null;
+  /** Build phase while `state === 'building'`; `null` when idle. */
+  phase?: string | null;
 }
 
 /** Accepted response for `ensure({ background: true })`. */

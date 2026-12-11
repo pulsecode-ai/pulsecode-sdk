@@ -182,6 +182,7 @@ class _BuildProgress:
     building_since: str
     files_total: int = 0
     files_indexed: int = 0
+    phase: str = "enumerating"
 
 
 # 构建进度按规范化项目根登记，使 status 查询无论命中哪个实例都能毫秒级
@@ -269,6 +270,9 @@ class IndexStatus:
     first_build: bool = False
     # 首次全量构建的开始时间；非构建期间为 ``None``。
     building_since: str | None = None
+    # 构建阶段（enumerating/hashing/embedding/lexical/finalizing）；
+    # 非构建期间为 ``None``。只用于可观测，不影响检索语义。
+    phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -463,6 +467,7 @@ class IndexManager:
         self._building_since: str | None = None
         self._build_files_total = 0
         self._build_files_indexed = 0
+        self._build_phase = "enumerating"
         self._build_key = os.path.normcase(str(self._project_root.root))
         self._closed = False
         self._last_error: str | None = None
@@ -745,8 +750,10 @@ class IndexManager:
         """
         started = time.perf_counter()
         if changed_paths is None:
+            self._set_build_phase("enumerating")
             enumeration = enumerate_files(self._project_root)
             candidates = enumeration.files
+            self._set_build_phase("hashing")
             changes = bundle.fh.diff(candidates, root=self._workdir)
             candidates_count: int | None = len(candidates)
             self._set_build_total(candidates_count)
@@ -785,6 +792,7 @@ class IndexManager:
             if checkpoint is not None and candidates_count is not None
             else None
         )
+        self._set_build_phase("embedding")
         for change in changes:
             self._advance_build_progress()
             processed += 1
@@ -858,7 +866,9 @@ class IndexManager:
                 counts["modified"] += 1
                 self._extend_affected(bundle, change.relpath, affected)
 
+        self._set_build_phase("lexical")
         self._flush_index_batches(bundle, applied, records, lexical_batches, base_dir)
+        self._set_build_phase("finalizing")
         self._write_manifest(
             bundle, candidates_count=candidates_count, base_dir=base_dir
         )
@@ -1670,6 +1680,7 @@ class IndexManager:
         building_since = ""
         files_total = 0
         files_indexed = 0
+        phase = "enumerating"
         with _BUILD_REGISTRY_LOCK:
             progress = _BUILD_REGISTRY.get(self._build_key)
             if progress is not None:
@@ -1677,6 +1688,7 @@ class IndexManager:
                 building_since = progress.building_since
                 files_total = progress.files_total
                 files_indexed = progress.files_indexed
+                phase = progress.phase
         if progress is None:
             with self._build_lock:
                 if not self._building or self._closed:
@@ -1685,6 +1697,7 @@ class IndexManager:
                 building_since = self._building_since or ""
                 files_total = self._build_files_total
                 files_indexed = self._build_files_indexed
+                phase = self._build_phase
         elif self._closed:
             return None
         return IndexStatus(
@@ -1708,6 +1721,7 @@ class IndexManager:
             head_changed=False,
             first_build=first_build,
             building_since=building_since,
+            phase=phase,
         )
 
     def _begin_build(self, *, first: bool) -> None:
@@ -1719,10 +1733,25 @@ class IndexManager:
             self._building_since = building_since
             self._build_files_total = 0
             self._build_files_indexed = 0
+            self._build_phase = "enumerating"
         with _BUILD_REGISTRY_LOCK:
             _BUILD_REGISTRY[self._build_key] = _BuildProgress(
-                owner=id(self), first_build=first, building_since=building_since
+                owner=id(self),
+                first_build=first,
+                building_since=building_since,
+                phase="enumerating",
             )
+
+    def _set_build_phase(self, phase: str) -> None:
+        """更新构建阶段；非构建期（增量 update）不生效。"""
+        with self._build_lock:
+            if not self._building:
+                return
+            self._build_phase = phase
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                progress.phase = phase
 
     def _set_build_total(self, total: int) -> None:
         """记录本次全量构建的候选文件总数。"""

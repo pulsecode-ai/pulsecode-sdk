@@ -226,3 +226,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
   - `_run_update` 分批 flush（lexical + filelist + graph.json）并按项目规模 checkpoint：`<500` 不落盘；`500–5000` 每 200 文件或 30 秒；`≥5000` 每 500 文件或 30 秒；成功写 manifest 后删除 checkpoint，失败保留供下次续建；`rebuild()` 成功后清理旧 checkpoint 避免误续建。
 - **分支**：`feature/index-resume-progress`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 6 个用例（RESUME 不 reset、配置不一致走 FULL、checkpoint 损坏回落 FULL、checkpoint 往返、规模自适应间隔）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **234 passed**；ruff check/format 与 pre-commit 全过。
+
+## 2026-12-11 T02：构建阶段可观测（phase 字段，只展示文件数）
+
+- **问题**：首次全量构建的哈希阶段 `files_total/indexed=0` 持续 10–30 分钟，用户无法区分「在哈希」与「卡死」；且 chunk 数对用户无体感（用户明确要求只展示文件数）。
+- **改动**：`IndexStatus` 新增 `phase`（enumerating/hashing/embedding/lexical/finalizing，非构建期为 null）；进程级 `_BuildProgress` 与实例字段同步 `phase`；`_run_update` 在枚举/哈希/嵌入/词法/收尾各阶段切换时更新；`_building_status` 快照输出 phase（跨实例可见）；TS 客户端 `RetrievalIndexStatus` 增加可选 `phase`。**不新增 chunk 数指标**。
+- **分支**：`feature/index-phase-status`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 2 用例（手动 phase 切换 + gated 构建期 status 返回 phase=embedding）；`pytest tests/sdk/retrieval` **219 passed**；ruff check/format、pre-commit 通过（仅剩 develop 既有 LLMEmbedder 协议 pyright 报错）。
