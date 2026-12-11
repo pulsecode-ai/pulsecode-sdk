@@ -646,3 +646,105 @@ def test_vector_failures_survive_reopen(repo: Path) -> None:
         assert "alpha.py" in reopened._vector_failures
     finally:
         reopened.close()
+
+
+def test_ensure_resumes_checkpoint_without_reset(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """存在有效 checkpoint 时走续建，不重置索引。"""
+    from dataclasses import replace
+
+    instance = IndexManager.open(
+        repo, vector_backend="memory", embedder=_ZeroEmbedder()
+    )
+    calls = {"reset": 0}
+    original_reset = instance._reset_indexes
+
+    def spy_reset() -> None:
+        calls["reset"] += 1
+        original_reset()
+
+    monkeypatch.setattr(instance, "_reset_indexes", spy_reset)
+    try:
+        checkpoint = replace(
+            instance._new_build_checkpoint(), files_total=3, files_done=1
+        )
+        instance._save_build_checkpoint(checkpoint)
+        status = instance.ensure()
+        assert status.state == "ready"
+        assert calls["reset"] == 0
+        assert not instance._paths.build_progress.exists()
+    finally:
+        instance.close()
+
+
+def test_ensure_full_rebuild_when_checkpoint_config_differs(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """checkpoint 的嵌入配置不一致时不得续建，必须全量重建。"""
+    from dataclasses import replace
+
+    instance = IndexManager.open(
+        repo, vector_backend="memory", embedder=_ZeroEmbedder()
+    )
+    calls = {"reset": 0}
+    original_reset = instance._reset_indexes
+
+    def spy_reset() -> None:
+        calls["reset"] += 1
+        original_reset()
+
+    monkeypatch.setattr(instance, "_reset_indexes", spy_reset)
+    try:
+        checkpoint = replace(instance._new_build_checkpoint(), embedding_model="other")
+        instance._save_build_checkpoint(checkpoint)
+        instance.ensure()
+        assert calls["reset"] == 1
+    finally:
+        instance.close()
+
+
+def test_corrupted_checkpoint_falls_back_to_full(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """进度文件损坏时按全量重建处理，不崩溃。"""
+    instance = IndexManager.open(
+        repo, vector_backend="memory", embedder=_ZeroEmbedder()
+    )
+    calls = {"reset": 0}
+    original_reset = instance._reset_indexes
+
+    def spy_reset() -> None:
+        calls["reset"] += 1
+        original_reset()
+
+    monkeypatch.setattr(instance, "_reset_indexes", spy_reset)
+    try:
+        instance._paths.build_progress.write_text("{not json", encoding="utf-8")
+        instance.ensure()
+        assert calls["reset"] == 1
+        assert instance._load_build_checkpoint() is None
+    finally:
+        instance.close()
+
+
+def test_build_checkpoint_roundtrip(repo: Path) -> None:
+    """checkpoint 能原子落盘并按原样读回。"""
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        checkpoint = instance._new_build_checkpoint()
+        instance._save_build_checkpoint(checkpoint)
+        loaded = instance._load_build_checkpoint()
+        assert loaded == checkpoint
+        assert instance._checkpoint_matches(checkpoint)
+    finally:
+        instance.close()
+
+
+def test_checkpoint_interval_adapts_to_project_size() -> None:
+    """checkpoint 间隔随项目规模自适应（小项目不落盘）。"""
+    instance = IndexManager.__new__(IndexManager)
+    assert instance._checkpoint_every(100) is None
+    assert instance._checkpoint_every(500) == 200
+    assert instance._checkpoint_every(4999) == 200
+    assert instance._checkpoint_every(5000) == 500

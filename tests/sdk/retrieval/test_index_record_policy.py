@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from openhands.sdk.retrieval.manager import (
@@ -74,6 +77,28 @@ def _manager_stub(monkeypatch: pytest.MonkeyPatch) -> IndexManager:
     manager = IndexManager.__new__(IndexManager)
     monkeypatch.setattr(manager, "_bundle", object(), raising=False)
     monkeypatch.setattr(manager, "_active_dir", None, raising=False)
+    monkeypatch.setattr(
+        manager,
+        "_paths",
+        SimpleNamespace(build_progress=Path("build-progress.json")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_project_root",
+        SimpleNamespace(root=Path("repo"), git_head=None),
+        raising=False,
+    )
+    monkeypatch.setattr(manager, "_embedding_model_name", lambda: "m", raising=False)
+    monkeypatch.setattr(manager, "_embedding_dim_name", lambda: 1024, raising=False)
+    monkeypatch.setattr(manager, "_load_build_checkpoint", lambda: None, raising=False)
+    monkeypatch.setattr(manager, "_clear_build_checkpoint", lambda: None, raising=False)
+    monkeypatch.setattr(
+        manager, "_new_build_checkpoint", lambda: object(), raising=False
+    )
+    monkeypatch.setattr(
+        manager, "_save_build_checkpoint", lambda checkpoint: None, raising=False
+    )
     return manager
 
 

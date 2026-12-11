@@ -91,11 +91,12 @@ class IndexManifest(BaseModel):
 
 
 class RebuildAction(str, Enum):
-    """重建判定结果：不重建、仅重建向量通道、或整体重建。"""
+    """重建判定结果：不重建、仅重建向量通道、整体重建、或续建未完成构建。"""
 
     NONE = "none"
     VECTOR_ONLY = "vector_only"
     FULL = "full"
+    RESUME = "resume"
 
 
 def _utc_now() -> str:
