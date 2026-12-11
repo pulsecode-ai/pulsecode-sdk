@@ -216,3 +216,13 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **改动**：① `LLMEmbedder` 对 400 做有限重试（最多 2 次、短退避），救回瞬时抖动；② `_upsert_vectors` 捕获单文件嵌入/写入失败——记录告警、累加 `_vector_pending`、不再向上抛错，构建继续；③ 失败清单持久化到 `<index>/vector-retry.json`，构建结束后按 60s/180s/600s 退避自动补嵌：专用 `_reembed_paths` 强制重嵌（不能走 `update()`，其哈希 diff 会把这些未变文件判为 SKIP），成功后从清单移除；④ 进程重启后从清单恢复继续补嵌；⑤ `close()` 取消重试定时器。
 - **分支**：`fix/index-embed-failure-tolerant`（从 `develop` 拉出）。
 - **验收**：`pytest tests/sdk/retrieval` **212 passed**（新增：400 重试成功/耗尽、失败记录不抛、失败清单落盘跨重开、Flaky 失败后自动补嵌清空）；`tests/agent_server` 索引回归 17 passed；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有 LLMEmbedder 协议 pyright 报错）。
+
+## 2026-12-11 T01：首次建索引断点续传（build-progress checkpoint + RESUME）
+
+- **缺陷**：manifest 只在整轮构建末尾写；中断/断网/关机后下次 ensure 判 FULL、先 `_reset_indexes()` 清空，已嵌入向量一并作废（实测 800 文件/375MB 归零）。增量 update 不等于断点续传。
+- **修复**：
+  - `paths.py` 新增 `build_progress`（`<index>/build-progress.json`）；`manifest.py` 的 `RebuildAction` 新增 `RESUME`。
+  - `manager.py` 新增 `_BuildCheckpoint` 落盘结构（root/schema/algo/model/dim/git_head/phase/时间戳/candidates_fingerprint/files_total/files_done）与原子读写/清理；`_ensure_index` 在 FULL 时先校验 checkpoint（root/schema/algo/embedding 配置一致）→ 命中则**不 `_reset_indexes()`**，直接基于现有 filelist 续建（已完成且 hash 未变的文件由 diff 判 SKIP）。
+  - `_run_update` 分批 flush（lexical + filelist + graph.json）并按项目规模 checkpoint：`<500` 不落盘；`500–5000` 每 200 文件或 30 秒；`≥5000` 每 500 文件或 30 秒；成功写 manifest 后删除 checkpoint，失败保留供下次续建；`rebuild()` 成功后清理旧 checkpoint 避免误续建。
+- **分支**：`feature/index-resume-progress`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 6 个用例（RESUME 不 reset、配置不一致走 FULL、checkpoint 损坏回落 FULL、checkpoint 往返、规模自适应间隔）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **234 passed**；ruff check/format 与 pre-commit 全过。

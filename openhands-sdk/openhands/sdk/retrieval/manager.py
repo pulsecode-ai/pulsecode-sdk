@@ -17,6 +17,7 @@
 """
 
 import atexit
+import hashlib
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
 )
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -136,6 +137,12 @@ def _command_excerpt(command: str | None, limit: int = 120) -> str:
 LOCK_TIMEOUT_SECONDS = 30.0
 # 单文件嵌入失败后的补嵌重试退避（秒）；最多重试 len(delays) 轮。
 _VECTOR_RETRY_DELAYS = (60.0, 180.0, 600.0)
+# 构建进度 checkpoint：按项目规模自适应，避免小项目承担无谓落盘开销。
+_CHECKPOINT_SMALL_LIMIT = 500
+_CHECKPOINT_MEDIUM_LIMIT = 5000
+_CHECKPOINT_MEDIUM_EVERY = 200
+_CHECKPOINT_LARGE_EVERY = 500
+_CHECKPOINT_MIN_SECONDS = 30.0
 # 非持锁线程等待 _guard() 的上限；构建期间撞锁的调用快失败而非无限排队。
 GUARD_WAIT_SECONDS = 5.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
@@ -146,6 +153,24 @@ class _ThreadState(threading.local):
     """线程本地状态：记录当前线程是否已持有文件锁。"""
 
     depth: int = 0
+
+
+@dataclass(frozen=True)
+class _BuildCheckpoint:
+    """落盘的未完成构建进度（跨进程/重启续建依据）。"""
+
+    schema_version: int
+    project_root: str
+    algo_version: int
+    embedding_model: str | None
+    embedding_dim: int | None
+    git_head: str | None
+    phase: str
+    started_at: str
+    updated_at: str
+    candidates_fingerprint: str
+    files_total: int
+    files_done: int
 
 
 @dataclass
@@ -594,13 +619,43 @@ class IndexManager:
     ) -> tuple[UpdateResult | None, EnumerationResult | None, bool]:
         """执行 ensure 决定的动作，返回更新统计、全量枚举与是否重建。"""
         if action is RebuildAction.FULL or action is RebuildAction.VECTOR_ONLY:
+            # 未完成的首次构建：不 reset，直接从 filelist 已有记录继续。
+            if action is RebuildAction.FULL:
+                checkpoint = self._load_build_checkpoint()
+                if checkpoint is not None and self._checkpoint_matches(checkpoint):
+                    logger.info(
+                        "检测到未完成构建，续建：root=%s files_done=%d/%d",
+                        self._project_root.root,
+                        checkpoint.files_done,
+                        checkpoint.files_total,
+                    )
+                    self._begin_build(first=manifest is None)
+                    try:
+                        result, enumeration = self._run_update(
+                            self._bundle,
+                            None,
+                            base_dir=self._active_dir,
+                            checkpoint=checkpoint,
+                        )
+                        return result, enumeration, False
+                    finally:
+                        self._end_build()
             # 没有清单时的全量重建才是真正的「首次建索引」；版本漂移全量
             # 重建仍算修复既有索引，不向 T34 前端暴露首次初始化。
             self._begin_build(first=manifest is None)
             try:
                 self._reset_indexes()
+                self._clear_build_checkpoint()
+                checkpoint = (
+                    self._new_build_checkpoint()
+                    if action is RebuildAction.FULL
+                    else None
+                )
                 result, enumeration = self._run_update(
-                    self._bundle, None, base_dir=self._active_dir
+                    self._bundle,
+                    None,
+                    base_dir=self._active_dir,
+                    checkpoint=checkpoint,
                 )
                 return result, enumeration, True
             finally:
@@ -680,6 +735,7 @@ class IndexManager:
         changed_paths: Sequence[str] | None,
         *,
         base_dir: Path,
+        checkpoint: _BuildCheckpoint | None = None,
     ) -> tuple[UpdateResult, EnumerationResult | None]:
         """在已持有锁的前提下执行一次增量更新。
 
@@ -694,6 +750,15 @@ class IndexManager:
             changes = bundle.fh.diff(candidates, root=self._workdir)
             candidates_count: int | None = len(candidates)
             self._set_build_total(candidates_count)
+            if checkpoint is not None:
+                checkpoint = replace(
+                    checkpoint,
+                    phase="hashing",
+                    files_total=candidates_count,
+                    candidates_fingerprint=self._candidates_fingerprint(enumeration),
+                    updated_at=_utc_now(),
+                )
+                self._save_build_checkpoint(checkpoint)
         else:
             explicit = list(
                 dict.fromkeys(
@@ -713,8 +778,29 @@ class IndexManager:
         lexical_batches: list[tuple[str, list[Chunk]]] = []
         indexed_at = _utc_now()
 
+        processed = 0
+        last_checkpoint = time.monotonic()
+        checkpoint_every = (
+            self._checkpoint_every(candidates_count)
+            if checkpoint is not None and candidates_count is not None
+            else None
+        )
         for change in changes:
             self._advance_build_progress()
+            processed += 1
+            if self._should_checkpoint(processed, checkpoint_every, last_checkpoint):
+                self._flush_index_batches(
+                    bundle, applied, records, lexical_batches, base_dir
+                )
+                last_checkpoint = time.monotonic()
+                if checkpoint is not None:
+                    checkpoint = replace(
+                        checkpoint,
+                        phase="embedding",
+                        files_done=max(0, processed - 1),
+                        updated_at=_utc_now(),
+                    )
+                    self._save_build_checkpoint(checkpoint)
             if self._rebuilding and self._cancel_event.is_set():
                 raise _Cancelled()
 
@@ -772,13 +858,12 @@ class IndexManager:
                 counts["modified"] += 1
                 self._extend_affected(bundle, change.relpath, affected)
 
-        bundle.lexical.reindex_files(lexical_batches)
-        bundle.fh.apply(applied, records)
-        _write_json_atomic(base_dir / _GRAPH_FILENAME, bundle.graph.to_dict())
-
+        self._flush_index_batches(bundle, applied, records, lexical_batches, base_dir)
         self._write_manifest(
             bundle, candidates_count=candidates_count, base_dir=base_dir
         )
+        if checkpoint is not None:
+            self._clear_build_checkpoint()
         result = UpdateResult(
             added=counts["added"],
             modified=counts["modified"],
@@ -979,6 +1064,112 @@ class IndexManager:
                     continue
                 chunks = chunk_file(relpath, text)
                 self._upsert_vectors(self._bundle, relpath, chunks)
+
+    def _should_checkpoint(
+        self, processed: int, every: int | None, last: float
+    ) -> bool:
+        if every is None:
+            return False
+        return (
+            processed % every == 0
+            or (time.monotonic() - last) >= _CHECKPOINT_MIN_SECONDS
+        )
+
+    def _checkpoint_every(self, files_total: int) -> int | None:
+        """按项目规模决定 checkpoint 间隔；小项目不 checkpoint。"""
+        if files_total < _CHECKPOINT_SMALL_LIMIT:
+            return None
+        if files_total < _CHECKPOINT_MEDIUM_LIMIT:
+            return _CHECKPOINT_MEDIUM_EVERY
+        return _CHECKPOINT_LARGE_EVERY
+
+    def _new_build_checkpoint(self) -> _BuildCheckpoint:
+        now = _utc_now()
+        return _BuildCheckpoint(
+            schema_version=SCHEMA_VERSION,
+            project_root=os.path.normcase(str(self._project_root.root)),
+            algo_version=ALGO_VERSION,
+            embedding_model=self._embedding_model_name(),
+            embedding_dim=self._embedding_dim_name(),
+            git_head=self._project_root.git_head,
+            phase="enumerating",
+            started_at=now,
+            updated_at=now,
+            candidates_fingerprint="",
+            files_total=0,
+            files_done=0,
+        )
+
+    def _checkpoint_matches(self, checkpoint: _BuildCheckpoint) -> bool:
+        """只有索引身份与嵌入配置完全一致才允许续建。"""
+        return (
+            checkpoint.project_root == os.path.normcase(str(self._project_root.root))
+            and checkpoint.schema_version == SCHEMA_VERSION
+            and checkpoint.algo_version == ALGO_VERSION
+            and checkpoint.embedding_model == self._embedding_model_name()
+            and checkpoint.embedding_dim == self._embedding_dim_name()
+        )
+
+    def _candidates_fingerprint(self, enumeration: EnumerationResult) -> str:
+        digest = hashlib.sha256()
+        for candidate in sorted(enumeration.files, key=lambda item: item.relpath):
+            digest.update(
+                (
+                    f"{candidate.relpath}\t{candidate.size}\t{candidate.mtime_ns}\n"
+                ).encode()
+            )
+        return digest.hexdigest()
+
+    def _load_build_checkpoint(self) -> _BuildCheckpoint | None:
+        path = self._paths.build_progress
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return _BuildCheckpoint(**data)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - 损坏的进度文件按全量重建处理
+            logger.warning(
+                "读取构建进度文件失败，按全量重建处理：path=%s error=%s", path, exc
+            )
+            return None
+
+    def _save_build_checkpoint(self, checkpoint: _BuildCheckpoint) -> None:
+        path = self._paths.build_progress
+        try:
+            payload = json.dumps(asdict(checkpoint), ensure_ascii=False)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入构建进度文件失败：path=%s error=%s", path, exc)
+
+    def _clear_build_checkpoint(self) -> None:
+        try:
+            self._paths.build_progress.unlink(missing_ok=True)
+        except OSError as exc:  # pragma: no cover - 只读目录等异常
+            logger.warning(
+                "删除构建进度文件失败：path=%s error=%s",
+                self._paths.build_progress,
+                exc,
+            )
+
+    def _flush_index_batches(
+        self,
+        bundle: _Bundle,
+        applied: list[FileChange],
+        records: dict[str, FileRecord],
+        lexical_batches: list[tuple[str, list[Chunk]]],
+        base_dir: Path,
+    ) -> None:
+        """把当前批次落到三路索引；用于 checkpoint 与最终收尾共用。"""
+        if lexical_batches:
+            bundle.lexical.reindex_files(lexical_batches)
+            lexical_batches.clear()
+        if applied or records:
+            bundle.fh.apply(applied, records)
+            applied.clear()
+            records.clear()
+        _write_json_atomic(base_dir / _GRAPH_FILENAME, bundle.graph.to_dict())
 
     def _extend_affected(
         self, bundle: _Bundle, relpath: str, affected: set[str]
@@ -1659,6 +1850,7 @@ class IndexManager:
         )
         self._save_vector_failures()
         self._schedule_vector_retry()
+        self._clear_build_checkpoint()
         return status
 
     def _rebuild_locked(self) -> IndexStatus:

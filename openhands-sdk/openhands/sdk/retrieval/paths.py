@@ -83,6 +83,7 @@ class IndexPaths:
     lock: Path
     tmp: Path
     current: Path
+    build_progress: Path
 
 
 class ProjectRootError(Exception):
@@ -369,6 +370,7 @@ def ensure_index_dir(project_root: ProjectRoot) -> IndexPaths:
         lock=index_dir / ".index.lock",
         tmp=index_dir / "tmp",
         current=index_dir / CURRENT_POINTER_NAME,
+        build_progress=index_dir / "build-progress.json",
     )
     for directory in (paths.root, paths.vectors, paths.tmp):
         directory.mkdir(parents=True, exist_ok=True)
