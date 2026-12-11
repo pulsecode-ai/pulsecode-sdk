@@ -209,3 +209,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **修复**：① status 快照改为**完全不持写锁**——只读 manifest/目录，不碰数据库连接，永久毫秒返回；② `ensure()` 失败/收尾分支的 `_build_status(None)` 改为 `_build_status_light()`，消除「构建失败后在全量枚举（约 40 秒）期间持锁」的隐性窗口。
 - **分支**：`fix/index-status-no-guard`（从 `develop` 拉出）。
 - **验收**：新增 `test_status_never_waits_for_build_lock`（另一线程持有 `_process_lock` 时 status <3s 返回、不抛错）；`pytest tests/sdk/retrieval` **208 passed**；ruff check/format 通过。
+
+## 2026-12-11 增强：单文件嵌入失败不中止构建，并自动补嵌重试
+
+- **背景**：上游 SiliconFlow 在长时间高频构建下偶发返回 400（同输入本地多轮实测全部成功）或超时；旧实现下任一条 embedding 失败即让整轮 5 万文件构建作废（实测 800 文件/375MB 进度一次归零）。
+- **改动**：① `LLMEmbedder` 对 400 做有限重试（最多 2 次、短退避），救回瞬时抖动；② `_upsert_vectors` 捕获单文件嵌入/写入失败——记录告警、累加 `_vector_pending`、不再向上抛错，构建继续；③ 失败清单持久化到 `<index>/vector-retry.json`，构建结束后按 60s/180s/600s 退避自动补嵌：专用 `_reembed_paths` 强制重嵌（不能走 `update()`，其哈希 diff 会把这些未变文件判为 SKIP），成功后从清单移除；④ 进程重启后从清单恢复继续补嵌；⑤ `close()` 取消重试定时器。
+- **分支**：`fix/index-embed-failure-tolerant`（从 `develop` 拉出）。
+- **验收**：`pytest tests/sdk/retrieval` **212 passed**（新增：400 重试成功/耗尽、失败记录不抛、失败清单落盘跨重开、Flaky 失败后自动补嵌清空）；`tests/agent_server` 索引回归 17 passed；ruff check/format 通过；pre-commit 通过（仅剩 develop 既有 LLMEmbedder 协议 pyright 报错）。

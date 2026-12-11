@@ -1,5 +1,6 @@
 """T08/T12/T16/T19 索引管理器的编排测试。"""
 
+import json
 import subprocess
 import threading
 from collections.abc import Iterator, Sequence
@@ -23,6 +24,22 @@ class _FailingEmbedder:
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         raise EmbeddingError("embedding backend down")
+
+
+class _FlakyEmbedder:
+    """首次调用失败、之后成功的嵌入器，用于验证失败文件能自动补嵌。"""
+
+    model_id = "flaky"
+    dimension = 4
+
+    def __init__(self) -> None:
+        self.failed_once = False
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not self.failed_once:
+            self.failed_once = True
+            raise EmbeddingError("simulated transient failure")
+        return [[0.0] * self.dimension for _ in texts]
 
 
 class _ZeroEmbedder:
@@ -319,13 +336,13 @@ def test_search_synchronously_refreshes_stale_content(
     assert "stale-auto-needle" in refreshed[0].snippet
 
 
-def test_update_propagates_embedding_error(repo: Path) -> None:
-    """增量写向量遇真实嵌入失败不再降级，直接冒泡 EmbeddingError。"""
+def test_update_records_embedding_failure_without_aborting(repo: Path) -> None:
+    """单文件嵌入失败只记录并跳过，不再让整次增量更新抛错。"""
     with IndexManager.open(
         repo, vector_backend="memory", embedder=_FailingEmbedder()
     ) as manager:
-        with pytest.raises(EmbeddingError):
-            manager.update()
+        manager.update()
+        assert manager._vector_failures
 
 
 def test_search_propagates_query_embedding_error(repo: Path) -> None:
@@ -450,8 +467,8 @@ def test_upsert_vectors_skips_oversized_chunks(repo: Path) -> None:
         instance.close()
 
 
-def test_upsert_vectors_error_includes_relpath(repo: Path) -> None:
-    """嵌入失败冒泡时错误消息带上文件路径，便于定位肇事文件。"""
+def test_upsert_vectors_records_failure_without_raising(repo: Path) -> None:
+    """嵌入失败时记录涉事文件并继续构建，不向调用方抛错。"""
     from openhands.sdk.retrieval.chunking import Chunk
 
     chunk = Chunk(
@@ -461,8 +478,9 @@ def test_upsert_vectors_error_includes_relpath(repo: Path) -> None:
         repo, vector_backend="memory", embedder=_FailingEmbedder()
     )
     try:
-        with pytest.raises(EmbeddingError, match="alpha.py"):
-            instance._upsert_vectors(instance._bundle, "alpha.py", [chunk])
+        instance._upsert_vectors(instance._bundle, "alpha.py", [chunk])
+        assert "alpha.py" in instance._vector_failures
+        assert instance._vector_pending >= 1
     finally:
         instance.close()
 
@@ -593,3 +611,38 @@ def test_status_never_waits_for_build_lock(repo: Path) -> None:
         release.set()
         holder.join(5)
         instance.close()
+
+
+def test_vector_failure_recorded_then_auto_retried(repo: Path) -> None:
+    """单文件嵌入失败不中止构建；失败清单记录后定向重试可补回。"""
+    embedder = _FlakyEmbedder()
+    instance = IndexManager.open(repo, vector_backend="memory", embedder=embedder)
+    try:
+        status = instance.ensure()
+        assert status.state in {"ready", "stale", "absent"}
+        assert len(instance._vector_failures) == 1
+        assert instance._vector_retry_path.exists()
+
+        instance._retry_vector_failures()
+        assert instance._vector_failures == set()
+
+        reloaded = json.loads(instance._vector_retry_path.read_text(encoding="utf-8"))
+        assert reloaded["relpaths"] == []
+    finally:
+        instance.close()
+
+
+def test_vector_failures_survive_reopen(repo: Path) -> None:
+    """失败清单落盘后，重开管理器仍可读到，供后续补嵌。"""
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        instance._mark_vector_failure("alpha.py")
+        instance._save_vector_failures()
+    finally:
+        instance.close()
+
+    reopened = IndexManager.open(repo, vector_backend="memory")
+    try:
+        assert "alpha.py" in reopened._vector_failures
+    finally:
+        reopened.close()

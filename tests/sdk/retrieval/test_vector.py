@@ -297,3 +297,45 @@ def test_llm_embedder_reject_includes_response_body() -> None:
 
     with pytest.raises(EmbeddingError, match=r"20015"):
         embedder.embed(["x" * 40000])
+
+
+def test_llm_embedder_retries_400_then_succeeds() -> None:
+    """400 属上游偶发拒绝，应有限重试后成功，而不是直接让构建作废。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(400, json={"code": 20015})
+        return httpx.Response(200, json={"data": [{"embedding": [1.0, 2.0]}]})
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        dimension=2,
+        max_retries=2,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    vectors = embedder.embed(["hello"])
+    assert calls["n"] == 2
+    assert vectors == [[1.0, 2.0]]
+
+
+def test_llm_embedder_400_exhausts_retries() -> None:
+    """持续 400 时最终抛错，重试次数有上限、不会无限重试。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(400, json={"code": 20015})
+
+    embedder = LLMEmbedder(
+        api_key="test-key",
+        dimension=2,
+        max_retries=2,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(EmbeddingError):
+        embedder.embed(["hello"])
+    assert calls["n"] == 3

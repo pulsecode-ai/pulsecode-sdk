@@ -541,6 +541,19 @@ class LLMEmbedder:
                 break
 
             if status >= 400:
+                # 上游对合法输入会偶发返回 400（code=20015），本地同输入可复现成功；
+                # 对 400 做有限重试，避免一次抖动让整轮构建作废。
+                if status == 400 and attempt < min(self._max_retries, 2):
+                    logger.warning(
+                        "embedding request rejected, retrying: batch=%d status=%d "
+                        "attempt=%d elapsed=%.3fs",
+                        len(batch),
+                        status,
+                        attempt + 1,
+                        elapsed,
+                    )
+                    self._sleep_backoff(attempt)
+                    continue
                 raise EmbeddingError(
                     f"embedding request rejected: status={status} "
                     f"reason={response.reason_phrase[:200]} "

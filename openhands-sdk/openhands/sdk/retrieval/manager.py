@@ -89,7 +89,6 @@ from openhands.sdk.retrieval.telemetry import get_telemetry, now_iso
 from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
     Embedder,
-    EmbeddingError,
     LLMEmbedder,
     NullEmbedder,
     VectorHit,
@@ -135,6 +134,8 @@ def _command_excerpt(command: str | None, limit: int = 120) -> str:
 
 
 LOCK_TIMEOUT_SECONDS = 30.0
+# 单文件嵌入失败后的补嵌重试退避（秒）；最多重试 len(delays) 轮。
+_VECTOR_RETRY_DELAYS = (60.0, 180.0, 600.0)
 # 非持锁线程等待 _guard() 的上限；构建期间撞锁的调用快失败而非无限排队。
 GUARD_WAIT_SECONDS = 5.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
@@ -441,6 +442,12 @@ class IndexManager:
         self._closed = False
         self._last_error: str | None = None
         self._vector_pending = 0
+        self._vector_failures: set[str] = set()
+        self._vector_retry_attempts = 0
+        self._vector_retry_timer: threading.Timer | None = None
+        self._vector_retry_lock = threading.Lock()
+        self._vector_retry_path = paths.root / "vector-retry.json"
+        self._load_vector_failures()
         self._chunk_ids_by_path: dict[str, set[str]] = {}
         self._stale_lock = threading.Lock()
         self._stale_timer: threading.Timer | None = None
@@ -505,6 +512,11 @@ class IndexManager:
             self._stale_pending.clear()
         if timer is not None:
             timer.cancel()
+        with self._vector_retry_lock:
+            vector_timer = self._vector_retry_timer
+            self._vector_retry_timer = None
+        if vector_timer is not None:
+            vector_timer.cancel()
         with self._process_lock:
             if self._closed:
                 return
@@ -573,6 +585,8 @@ class IndexManager:
             _elapsed_ms(started),
             self._project_root.root,
         )
+        self._save_vector_failures()
+        self._schedule_vector_retry()
         return status
 
     def _ensure_index(
@@ -818,22 +832,26 @@ class IndexManager:
         texts = [chunk.body for chunk in embeddable]
         try:
             embeddings = self._embedder.embed(texts)
-        except EmbeddingError as exc:
-            # 真实嵌入失败（超时/网络/400 重试耗尽）不降级，带上文件路径冒泡。
-            raise EmbeddingError(f"{exc} (relpath={relpath})") from exc
-        except Exception as exc:  # noqa: BLE001 - 非嵌入协议异常仍降级
-            logger.warning("嵌入失败，跳过向量写入：relpath=%s error=%s", relpath, exc)
-            self._vector_pending += len(chunks)
+        except Exception as exc:  # noqa: BLE001 - 单文件失败不得中止整轮构建
+            logger.warning(
+                "嵌入失败，跳过该文件向量（构建继续，稍后自动重试）："
+                "relpath=%s error=%s",
+                relpath,
+                exc,
+            )
+            self._vector_pending += len(embeddable)
+            self._mark_vector_failure(relpath)
             return
-            if len(embeddings) != len(embeddable):
-                logger.warning(
-                    "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
-                    relpath,
-                    len(embeddable),
-                    len(embeddings),
-                )
-                self._vector_pending += len(embeddable)
-                return
+        if len(embeddings) != len(embeddable):
+            logger.warning(
+                "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
+                relpath,
+                len(embeddable),
+                len(embeddings),
+            )
+            self._vector_pending += len(embeddable)
+            self._mark_vector_failure(relpath)
+            return
 
         ids = [chunk.chunk_id for chunk in embeddable]
         metadatas = [
@@ -853,8 +871,114 @@ class IndexManager:
         except Exception as exc:  # noqa: BLE001
             logger.warning("向量写入失败：relpath=%s error=%s", relpath, exc)
             self._vector_pending += len(embeddable)
+            self._mark_vector_failure(relpath)
             return
         self._chunk_ids_by_path[relpath] = set(ids)
+        self._clear_vector_failure(relpath)
+
+    def _load_vector_failures(self) -> None:
+        """读取上次构建遗留的嵌入失败清单（跨进程重启继续补嵌）。"""
+        try:
+            data = json.loads(self._vector_retry_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception as exc:  # noqa: BLE001 - 清单损坏不应阻塞打开索引
+            logger.warning(
+                "读取向量失败清单失败：path=%s error=%s",
+                self._vector_retry_path,
+                exc,
+            )
+            return
+        relpaths = data.get("relpaths") if isinstance(data, dict) else None
+        if isinstance(relpaths, list):
+            self._vector_failures = {p for p in relpaths if isinstance(p, str)}
+
+    def _save_vector_failures(self) -> None:
+        """把嵌入失败清单落盘；失败只告警，不影响构建结果。"""
+        with self._vector_retry_lock:
+            relpaths = sorted(self._vector_failures)
+        try:
+            payload = json.dumps({"relpaths": relpaths}, ensure_ascii=False)
+            tmp = self._vector_retry_path.with_suffix(".json.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self._vector_retry_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "写入向量失败清单失败：path=%s error=%s",
+                self._vector_retry_path,
+                exc,
+            )
+
+    def _mark_vector_failure(self, relpath: str) -> None:
+        with self._vector_retry_lock:
+            self._vector_failures.add(relpath)
+
+    def _clear_vector_failure(self, relpath: str) -> None:
+        with self._vector_retry_lock:
+            self._vector_failures.discard(relpath)
+
+    def _schedule_vector_retry(self) -> None:
+        """构建结束后为失败文件调度补嵌重试（有限次数、递增退避）。"""
+        with self._vector_retry_lock:
+            if self._closed or not self._vector_failures:
+                return
+            if self._vector_retry_timer is not None:
+                return
+            attempt = self._vector_retry_attempts
+            if attempt >= len(_VECTOR_RETRY_DELAYS):
+                logger.warning(
+                    "向量补嵌重试已达上限，放弃剩余文件：count=%d",
+                    len(self._vector_failures),
+                )
+                return
+            delay = _VECTOR_RETRY_DELAYS[attempt]
+            timer = threading.Timer(delay, self._retry_vector_failures)
+            timer.daemon = True
+            self._vector_retry_timer = timer
+            timer.start()
+        logger.info(
+            "已调度向量补嵌重试：delay=%.0fs attempt=%d count=%d",
+            delay,
+            attempt + 1,
+            len(self._vector_failures),
+        )
+
+    def _retry_vector_failures(self) -> None:
+        """对失败文件做一次定向增量重试；仍失败的按更长时间再排一次。"""
+        with self._vector_retry_lock:
+            self._vector_retry_timer = None
+            pending = sorted(self._vector_failures)
+            if not pending or self._closed:
+                return
+            self._vector_retry_attempts += 1
+            attempt = self._vector_retry_attempts
+        logger.info("开始向量补嵌重试：attempt=%d count=%d", attempt, len(pending))
+        try:
+            self._reembed_paths(pending)
+        except Exception as exc:  # noqa: BLE001 - 构建忙/网络异常都稍后再试
+            logger.warning("向量补嵌重试失败：error=%s", exc)
+        self._save_vector_failures()
+        if attempt < len(_VECTOR_RETRY_DELAYS):
+            self._schedule_vector_retry()
+
+    def _reembed_paths(self, relpaths: Sequence[str]) -> None:
+        """强制重新嵌入指定文件。
+
+        不能用 ``update()``：其哈希 diff 会把这些「内容未变、只是上次嵌入失败」
+        的文件判为 SKIP，永远不会重新嵌入。
+        """
+        with self._guard():
+            self._require_open()
+            for relpath in relpaths:
+                if self._cancel_event.is_set():
+                    return
+                try:
+                    text = self._read_text(relpath)
+                except Exception as exc:  # noqa: BLE001 - 单文件失败继续下一个
+                    logger.warning("补嵌读取失败：relpath=%s error=%s", relpath, exc)
+                    continue
+                chunks = chunk_file(relpath, text)
+                self._upsert_vectors(self._bundle, relpath, chunks)
 
     def _extend_affected(
         self, bundle: _Bundle, relpath: str, affected: set[str]
@@ -1533,6 +1657,8 @@ class IndexManager:
             _elapsed_ms(started),
             self._project_root.root,
         )
+        self._save_vector_failures()
+        self._schedule_vector_retry()
         return status
 
     def _rebuild_locked(self) -> IndexStatus:
