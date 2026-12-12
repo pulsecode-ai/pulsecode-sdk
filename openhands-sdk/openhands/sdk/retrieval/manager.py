@@ -283,6 +283,13 @@ class IndexStatus:
     # 构建阶段（enumerating/hashing/embedding/lexical/finalizing）；
     # 非构建期间为 ``None``。只用于可观测，不影响检索语义。
     phase: str | None = None
+    # 嵌入失败待补嵌的文件数；补嵌成功后归零。供运维页显示
+    # 「ready（N 个文件向量待补嵌）」。
+    vector_failed_count: int = 0
+    # 已尝试补嵌重试的次数。
+    vector_retry_attempts: int = 0
+    # 最近一次向量失败的错误信息；补嵌成功后清除。
+    last_vector_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -496,6 +503,7 @@ class IndexManager:
         self._vector_pending = 0
         self._vector_failures: set[str] = set()
         self._vector_retry_attempts = 0
+        self._last_vector_error: str | None = None
         self._vector_retry_timer: threading.Timer | None = None
         self._vector_retry_lock = threading.Lock()
         self._vector_retry_path = paths.root / "vector-retry.json"
@@ -1002,9 +1010,13 @@ class IndexManager:
                 exc,
             )
             self._vector_pending += len(embeddable)
-            self._mark_vector_failure(relpath)
+            self._mark_vector_failure(relpath, str(exc))
             return
         if len(embeddings) != len(embeddable):
+            mismatch = (
+                f"embedding count mismatch: expected={len(embeddable)} "
+                f"got={len(embeddings)}"
+            )
             logger.warning(
                 "嵌入数量不匹配，跳过向量写入：relpath=%s expected=%d got=%d",
                 relpath,
@@ -1012,7 +1024,7 @@ class IndexManager:
                 len(embeddings),
             )
             self._vector_pending += len(embeddable)
-            self._mark_vector_failure(relpath)
+            self._mark_vector_failure(relpath, mismatch)
             return
 
         ids = [chunk.chunk_id for chunk in embeddable]
@@ -1033,7 +1045,7 @@ class IndexManager:
         except Exception as exc:  # noqa: BLE001
             logger.warning("向量写入失败：relpath=%s error=%s", relpath, exc)
             self._vector_pending += len(embeddable)
-            self._mark_vector_failure(relpath)
+            self._mark_vector_failure(relpath, str(exc))
             return
         self._chunk_ids_by_path[relpath] = set(ids)
         self._clear_vector_failure(relpath)
@@ -1071,13 +1083,18 @@ class IndexManager:
                 exc,
             )
 
-    def _mark_vector_failure(self, relpath: str) -> None:
+    def _mark_vector_failure(self, relpath: str, error: str | None = None) -> None:
+        """记录嵌入失败文件；``error`` 提供时刷新最近一次错误文本。"""
         with self._vector_retry_lock:
             self._vector_failures.add(relpath)
+            if error is not None:
+                self._last_vector_error = error
 
     def _clear_vector_failure(self, relpath: str) -> None:
         with self._vector_retry_lock:
             self._vector_failures.discard(relpath)
+            if not self._vector_failures:
+                self._last_vector_error = None
 
     def _schedule_vector_retry(self) -> None:
         """构建结束后为失败文件调度补嵌重试（有限次数、递增退避）。"""
@@ -1704,6 +1721,10 @@ class IndexManager:
             state = IndexState.STALE.value
         else:
             state = IndexState.READY.value
+        with self._vector_retry_lock:
+            vector_failed_count = len(self._vector_failures)
+            vector_retry_attempts = self._vector_retry_attempts
+            last_vector_error = self._last_vector_error
         return IndexStatus(
             workspace=str(self._working_dir),
             project_root=str(self._project_root.root),
@@ -1734,6 +1755,9 @@ class IndexManager:
             updated_at=manifest.updated_at if manifest is not None else "",
             last_error=self._last_error,
             head_changed=head_changed,
+            vector_failed_count=vector_failed_count,
+            vector_retry_attempts=vector_retry_attempts,
+            last_vector_error=last_vector_error,
         )
 
     def _building_status(self) -> IndexStatus | None:
@@ -1768,6 +1792,10 @@ class IndexManager:
                 phase = self._build_phase
         elif self._closed:
             return None
+        with self._vector_retry_lock:
+            vector_failed_count = len(self._vector_failures)
+            vector_retry_attempts = self._vector_retry_attempts
+            last_vector_error = self._last_vector_error
         return IndexStatus(
             workspace=str(self._working_dir),
             project_root=str(self._project_root.root),
@@ -1790,6 +1818,9 @@ class IndexManager:
             first_build=first_build,
             building_since=building_since,
             phase=phase,
+            vector_failed_count=vector_failed_count,
+            vector_retry_attempts=vector_retry_attempts,
+            last_vector_error=last_vector_error,
         )
 
     def _begin_build(self, *, first: bool) -> None:
@@ -2019,7 +2050,10 @@ class IndexManager:
             state = IndexState.STALE.value
         else:
             state = IndexState.READY.value
-
+        with self._vector_retry_lock:
+            vector_failed_count = len(self._vector_failures)
+            vector_retry_attempts = self._vector_retry_attempts
+            last_vector_error = self._last_vector_error
         return IndexStatus(
             workspace=str(self._working_dir),
             project_root=str(self._project_root.root),
@@ -2050,6 +2084,9 @@ class IndexManager:
             updated_at=manifest.updated_at if manifest is not None else "",
             last_error=self._last_error,
             head_changed=head_changed,
+            vector_failed_count=vector_failed_count,
+            vector_retry_attempts=vector_retry_attempts,
+            last_vector_error=last_vector_error,
         )
 
     def rebuild(self) -> IndexStatus:
