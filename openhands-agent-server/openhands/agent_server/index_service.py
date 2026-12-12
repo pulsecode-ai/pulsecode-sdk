@@ -423,7 +423,9 @@ class IndexService:
                     {
                         "code": "REBUILD_IN_PROGRESS",
                         "message": "该工作区正在重建索引",
-                    }
+                    },
+                    extra={"retryable": True, "hint": "retry_later"},
+                    retry_after="5",
                 )
             manager.cancel()
         future: Future[None] = self._executor.submit(
