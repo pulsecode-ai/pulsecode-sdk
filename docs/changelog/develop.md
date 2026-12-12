@@ -246,3 +246,15 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **改动**：`IndexService._submit_rebuild` 在 `REBUILD_IN_PROGRESS` 冲突时改带 `extra={"retryable": True, "hint": "retry_later"}`、`retry_after="5"`，响应即含 `Retry-After: 5` 且 `retryable=true`（属「构建中/暂时不可用」而非真故障）。
 - **分支**：`feature/index-error-retry-after`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：`test_index_rebuild_accepted_then_conflict` 断言 409 的 `Retry-After: 5` 头 + `retryable=true`/`hint=retry_later`；`test_index_router/test_error_semantics/test_index_service_background/test_domain_errors` **92 passed**，ruff 与 pre-commit（含 pyright）全过。
+## 2026-12-12 T04：构建看门狗（心跳 + 独立 watchdog + 协作式取消）
+
+- **缺陷（D11）**：构建持锁线程卡死时 CPU 停止、锁不释放，所有索引 API 撞锁，且状态永久停在 building、无法自动恢复。
+- **改动**：
+  - `manager.py` 新增构建心跳：每处理一个文件刷新单调时间戳 `_build_heartbeat_at`；有 checkpoint 时每 30s 原子刷新 `build-progress.json` 的 `updated_at`/`files_done`（跨进程/重启可判进度）。
+  - 新增独立 watchdog daemon 线程（`_begin_build` 启、`_end_build`/`close` 停）：每 60s 只读内存状态（不取 `_process_lock`、不阻塞持锁线程），`building` 且 idle 超阶段阈值（hashing 1800s / embedding 600s / 其它兜底 1800s）→ 记 warning + 置 `_cancel_event`。
+  - `_run_update` 在每文件循环顶部及写 manifest 前检查取消，命中抛内部 `_Cancelled`。
+  - 取消时先 flush 已处理批次、保存 checkpoint 再抛出；`finally` 释放锁、保留 progress；续建以 `files_done` 为基数、SKIP/DELETE 不重复计数（进度不回退）。
+  - 状态机：`ensure` 单列处理 `_Cancelled` → `state=error + last_error`；修正状态优先级（error 先于 absent，避免首次构建失败被误报 absent）；`rebuild` 被看门狗中止同样置 error，用户主动 cancel 仍保留原索引状态。
+- **分支**：`feature/index-watchdog`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `tests/sdk/retrieval/test_index_watchdog.py`（4 用例：卡死中止并释放锁、取消后 status=error 可读、取消后续建 files_done 不回退、正常快速构建不误杀）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **240 passed, 2 skipped**；ruff check/format 全过。
+- **已知取舍**：真正永不返回的底层调用无法被协作式取消打断（符合任务书边界「最坏等当前文件处理完成即退出」）；测试用「收到取消信号才返回」的 embedder 忠实覆盖该场景。
