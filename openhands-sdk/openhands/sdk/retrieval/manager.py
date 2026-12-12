@@ -147,6 +147,16 @@ _CHECKPOINT_MIN_SECONDS = 30.0
 GUARD_WAIT_SECONDS = 5.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
 STALE_REFRESH_DEBOUNCE_SECONDS = 0.2
+# 构建看门狗：独立后台线程按固定间隔检查是否有进度心跳；只有真正长时间
+# 无进度才中止，正常构建（每处理一个文件即刷新心跳）不会被误杀。
+_WATCHDOG_INTERVAL_SECONDS = 60.0
+# 按阶段分档的空进度阈值（秒）：哈希阶段允许更长，嵌入阶段 10 分钟。
+_WATCHDOG_PHASE_THRESHOLDS: dict[str, float] = {
+    "hashing": 30 * 60.0,
+    "embedding": 10 * 60.0,
+}
+# 其它阶段（枚举/词法/收尾）的兜底阈值；与哈希阶段一致，避免误杀。
+_WATCHDOG_DEFAULT_THRESHOLD_SECONDS = 30 * 60.0
 
 
 class _ThreadState(threading.local):
@@ -468,6 +478,18 @@ class IndexManager:
         self._build_files_total = 0
         self._build_files_indexed = 0
         self._build_phase = "enumerating"
+        # 进度心跳：任何进度推进都刷新单调整时间；看门狗据此判断是否无进度。
+        self._build_heartbeat_at = time.monotonic()
+        self._build_heartbeat_interval = _CHECKPOINT_MIN_SECONDS
+        # 看门狗状态：取消原因与是否由看门狗触发，供状态机决定置 error。
+        self._cancel_reason: str | None = None
+        self._watchdog_triggered = False
+        self._watchdog_lock = threading.Lock()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._watchdog_interval = _WATCHDOG_INTERVAL_SECONDS
+        self._watchdog_thresholds = dict(_WATCHDOG_PHASE_THRESHOLDS)
+        self._watchdog_default_threshold = _WATCHDOG_DEFAULT_THRESHOLD_SECONDS
         self._build_key = os.path.normcase(str(self._project_root.root))
         self._closed = False
         self._last_error: str | None = None
@@ -536,6 +558,7 @@ class IndexManager:
 
     def close(self) -> None:
         """关闭全部索引并释放锁；重复调用安全。"""
+        self._stop_watchdog()
         with self._stale_lock:
             timer = self._stale_timer
             self._stale_timer = None
@@ -582,6 +605,16 @@ class IndexManager:
             try:
                 result, enumeration, rebuilt = self._ensure_index(manifest, action)
                 self._last_error = None
+            except _Cancelled as exc:
+                # 看门狗协作式中止：保留进度供续建，状态转为 error 而非 building。
+                enumeration = None
+                self._last_error = str(exc) or "索引构建已被看门狗中止"
+                error = self._last_error
+                logger.warning(
+                    "ensure 已被看门狗中止：root=%s reason=%s",
+                    self._project_root.root,
+                    self._last_error,
+                )
             except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
                 enumeration = None
                 self._last_error = str(exc)
@@ -787,93 +820,127 @@ class IndexManager:
 
         processed = 0
         last_checkpoint = time.monotonic()
+        last_heartbeat = time.monotonic()
         checkpoint_every = (
             self._checkpoint_every(candidates_count)
             if checkpoint is not None and candidates_count is not None
             else None
         )
+        # 续建时已有 ``files_done`` 个文件可能已落盘；以该值为基数继续推进，
+        # 避免进度回退。这些文件在本轮 diff 中表现为 SKIP/DELETE，不再重复计数。
+        resume_base = checkpoint.files_done if checkpoint is not None else 0
+        if resume_base > 0:
+            self._seed_build_progress(resume_base)
         self._set_build_phase("embedding")
-        for change in changes:
-            self._advance_build_progress()
-            processed += 1
-            if self._should_checkpoint(processed, checkpoint_every, last_checkpoint):
-                self._flush_index_batches(
-                    bundle, applied, records, lexical_batches, base_dir
+        try:
+            for change in changes:
+                self._raise_if_cancelled()
+                if resume_base > 0 and change.kind in (
+                    ChangeKind.SKIP,
+                    ChangeKind.DELETE,
+                ):
+                    self._touch_build_heartbeat()
+                else:
+                    self._advance_build_progress()
+                processed += 1
+                should_checkpoint = self._should_checkpoint(
+                    processed, checkpoint_every, last_checkpoint
                 )
-                last_checkpoint = time.monotonic()
-                if checkpoint is not None:
+                heartbeat_due = (
+                    checkpoint is not None
+                    and (time.monotonic() - last_heartbeat)
+                    >= self._build_heartbeat_interval
+                )
+                if should_checkpoint:
+                    self._flush_index_batches(
+                        bundle, applied, records, lexical_batches, base_dir
+                    )
+                    last_checkpoint = time.monotonic()
+                if checkpoint is not None and (should_checkpoint or heartbeat_due):
+                    # 心跳：进度推进时刷新落盘 ``updated_at``，让跨进程/重启也能
+                    # 判断构建是否仍在推进，并为看门狗提供可读依据。
                     checkpoint = replace(
                         checkpoint,
                         phase="embedding",
-                        files_done=max(0, processed - 1),
+                        files_done=self._current_build_done(),
                         updated_at=_utc_now(),
                     )
                     self._save_build_checkpoint(checkpoint)
-            if self._rebuilding and self._cancel_event.is_set():
-                raise _Cancelled()
+                    last_heartbeat = time.monotonic()
 
-            if change.kind is ChangeKind.SKIP:
-                counts["skipped"] += 1
-                applied.append(change)
-                continue
-            if change.kind is ChangeKind.TOUCH:
-                counts["touched"] += 1
-                applied.append(change)
-                continue
-            if change.kind is ChangeKind.DELETE:
-                self._delete_file(bundle, change.relpath)
-                counts["deleted"] += 1
-                applied.append(change)
-                continue
+                if change.kind is ChangeKind.SKIP:
+                    counts["skipped"] += 1
+                    applied.append(change)
+                    continue
+                if change.kind is ChangeKind.TOUCH:
+                    counts["touched"] += 1
+                    applied.append(change)
+                    continue
+                if change.kind is ChangeKind.DELETE:
+                    self._delete_file(bundle, change.relpath)
+                    counts["deleted"] += 1
+                    applied.append(change)
+                    continue
 
-            try:
-                text = self._read_text(change.relpath)
-            except OSError:
-                # 枚举与读取之间文件消失：降级为删除，避免残留失效记录。
-                self._delete_file(bundle, change.relpath)
-                counts["deleted"] += 1
-                applied.append(
-                    FileChange(
-                        ChangeKind.DELETE,
-                        change.relpath,
-                        change.size,
-                        change.mtime_ns,
+                try:
+                    text = self._read_text(change.relpath)
+                except OSError:
+                    # 枚举与读取之间文件消失：降级为删除，避免残留失效记录。
+                    self._delete_file(bundle, change.relpath)
+                    counts["deleted"] += 1
+                    applied.append(
+                        FileChange(
+                            ChangeKind.DELETE,
+                            change.relpath,
+                            change.size,
+                            change.mtime_ns,
+                        )
                     )
+                    continue
+
+                chunks = chunk_file(change.relpath, text)
+                lexical_batches.append((change.relpath, chunks))
+                bundle.graph.remove_file(change.relpath)
+                bundle.graph.add_file(change.relpath, text)
+                if self._vector_available():
+                    self._upsert_vectors(bundle, change.relpath, chunks)
+
+                records[change.relpath] = FileRecord(
+                    relpath=change.relpath,
+                    mtime_ns=change.mtime_ns or 0,
+                    size=change.size or 0,
+                    sha256=self._safe_hash(change.relpath),
+                    lang=_language_of(change.relpath),
+                    chunk_count=len(chunks),
+                    indexed_at=indexed_at,
                 )
-                continue
+                applied.append(change)
+                affected.add(change.relpath)
+                if change.kind is ChangeKind.ADD:
+                    counts["added"] += 1
+                else:
+                    counts["modified"] += 1
+                    self._extend_affected(bundle, change.relpath, affected)
 
-            chunks = chunk_file(change.relpath, text)
-            lexical_batches.append((change.relpath, chunks))
-            bundle.graph.remove_file(change.relpath)
-            bundle.graph.add_file(change.relpath, text)
-            if self._vector_available():
-                self._upsert_vectors(bundle, change.relpath, chunks)
-
-            records[change.relpath] = FileRecord(
-                relpath=change.relpath,
-                mtime_ns=change.mtime_ns or 0,
-                size=change.size or 0,
-                sha256=self._safe_hash(change.relpath),
-                lang=_language_of(change.relpath),
-                chunk_count=len(chunks),
-                indexed_at=indexed_at,
+            # 单文件项目：循环结束后若已收到取消信号，仍须在写 manifest 前退出。
+            self._raise_if_cancelled()
+            self._set_build_phase("lexical")
+            self._flush_index_batches(
+                bundle, applied, records, lexical_batches, base_dir
             )
-            applied.append(change)
-            affected.add(change.relpath)
-            if change.kind is ChangeKind.ADD:
-                counts["added"] += 1
-            else:
-                counts["modified"] += 1
-                self._extend_affected(bundle, change.relpath, affected)
-
-        self._set_build_phase("lexical")
-        self._flush_index_batches(bundle, applied, records, lexical_batches, base_dir)
-        self._set_build_phase("finalizing")
-        self._write_manifest(
-            bundle, candidates_count=candidates_count, base_dir=base_dir
-        )
-        if checkpoint is not None:
-            self._clear_build_checkpoint()
+            self._set_build_phase("finalizing")
+            self._write_manifest(
+                bundle, candidates_count=candidates_count, base_dir=base_dir
+            )
+            if checkpoint is not None:
+                self._clear_build_checkpoint()
+        except _Cancelled:
+            # 协作式取消：先把已处理批次落盘并保存进度，再向上抛出让 finally
+            # 释放锁；下次 ensure 命中 checkpoint 即可续建（不 reset、不回退）。
+            self._persist_cancelled_progress(
+                bundle, applied, records, lexical_batches, base_dir, checkpoint
+            )
+            raise
         result = UpdateResult(
             added=counts["added"],
             modified=counts["modified"],
@@ -1628,10 +1695,11 @@ class IndexManager:
         )
         if self._rebuilding:
             state = IndexState.BUILDING.value
+        elif self._last_error is not None:
+            # 失败/看门狗中止优先于「无清单」：否则首次构建失败会被误报为 absent。
+            state = IndexState.ERROR.value
         elif manifest is None:
             state = IndexState.ABSENT.value
-        elif self._last_error is not None:
-            state = IndexState.ERROR.value
         elif files_pending > 0:
             state = IndexState.STALE.value
         else:
@@ -1727,6 +1795,10 @@ class IndexManager:
     def _begin_build(self, *, first: bool) -> None:
         """标记一次全量构建开始；``first`` 表示没有任何既有清单。"""
         building_since = _utc_now()
+        # 每次构建开始重置取消信号与看门狗原因，避免上一轮残留误杀新构建。
+        self._cancel_event.clear()
+        self._cancel_reason = None
+        self._watchdog_triggered = False
         with self._build_lock:
             self._building = True
             self._first_build = first
@@ -1734,6 +1806,7 @@ class IndexManager:
             self._build_files_total = 0
             self._build_files_indexed = 0
             self._build_phase = "enumerating"
+            self._build_heartbeat_at = time.monotonic()
         with _BUILD_REGISTRY_LOCK:
             _BUILD_REGISTRY[self._build_key] = _BuildProgress(
                 owner=id(self),
@@ -1741,6 +1814,7 @@ class IndexManager:
                 building_since=building_since,
                 phase="enumerating",
             )
+        self._start_watchdog()
 
     def _set_build_phase(self, phase: str) -> None:
         """更新构建阶段；非构建期（增量 update）不生效。"""
@@ -1748,6 +1822,7 @@ class IndexManager:
             if not self._building:
                 return
             self._build_phase = phase
+            self._build_heartbeat_at = time.monotonic()
         with _BUILD_REGISTRY_LOCK:
             progress = _BUILD_REGISTRY.get(self._build_key)
             if progress is not None and progress.owner == id(self):
@@ -1759,25 +1834,150 @@ class IndexManager:
             if not self._building:
                 return
             self._build_files_total = total
+            self._build_heartbeat_at = time.monotonic()
         with _BUILD_REGISTRY_LOCK:
             progress = _BUILD_REGISTRY.get(self._build_key)
             if progress is not None and progress.owner == id(self):
                 progress.files_total = total
 
     def _advance_build_progress(self) -> None:
-        """推进构建进度；非构建期（增量更新）不做任何事。"""
+        """推进构建进度并刷新心跳；非构建期（增量更新）不做任何事。"""
         with self._build_lock:
             if not self._building:
                 return
             self._build_files_indexed += 1
             indexed = self._build_files_indexed
+            self._build_heartbeat_at = time.monotonic()
         with _BUILD_REGISTRY_LOCK:
             progress = _BUILD_REGISTRY.get(self._build_key)
             if progress is not None and progress.owner == id(self):
                 progress.files_indexed = indexed
 
+    def _touch_build_heartbeat(self) -> None:
+        """仅刷新心跳而不推进计数；用于续建时已落盘文件的 SKIP/DELETE。"""
+        with self._build_lock:
+            if self._building:
+                self._build_heartbeat_at = time.monotonic()
+
+    def _seed_build_progress(self, done: int) -> None:
+        """续建时以既有 ``files_done`` 为进度基数，保证进度不回退。"""
+        with self._build_lock:
+            if not self._building:
+                return
+            self._build_files_indexed = done
+            self._build_heartbeat_at = time.monotonic()
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(self._build_key)
+            if progress is not None and progress.owner == id(self):
+                progress.files_indexed = done
+
+    def _current_build_done(self) -> int:
+        with self._build_lock:
+            return self._build_files_indexed
+
+    def _current_build_phase(self) -> str:
+        with self._build_lock:
+            return self._build_phase
+
+    def _raise_if_cancelled(self) -> None:
+        """协作式取消检查：仅构建进行中且收到取消信号时抛出内部异常。"""
+        if (self._building or self._rebuilding) and self._cancel_event.is_set():
+            raise _Cancelled(self._cancel_reason or "索引构建已被取消")
+
+    def _persist_cancelled_progress(
+        self,
+        bundle: _Bundle,
+        applied: list[FileChange],
+        records: dict[str, FileRecord],
+        lexical_batches: list[tuple[str, list[Chunk]]],
+        base_dir: Path,
+        checkpoint: _BuildCheckpoint | None,
+    ) -> None:
+        """取消时落盘已处理批次并保存进度，供下次 ``ensure`` 续建。
+
+        落盘失败只告警，不影响取消语义（最坏是下次从更早的 checkpoint 续建）。
+        """
+        try:
+            self._flush_index_batches(
+                bundle, applied, records, lexical_batches, base_dir
+            )
+        except Exception as exc:  # noqa: BLE001 - 落盘失败不应覆盖取消
+            logger.warning("取消时落盘部分索引失败（已忽略）：error=%s", exc)
+        if checkpoint is not None:
+            self._save_build_checkpoint(
+                replace(
+                    checkpoint,
+                    phase=self._current_build_phase(),
+                    files_done=self._current_build_done(),
+                    updated_at=_utc_now(),
+                )
+            )
+
+    def _start_watchdog(self) -> None:
+        """启动构建看门狗后台线程；重复调用不会叠加线程。"""
+        with self._watchdog_lock:
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            self._watchdog_stop.clear()
+            thread = threading.Thread(
+                target=self._watchdog_loop,
+                args=(self._watchdog_interval,),
+                name="index-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread = thread
+        thread.start()
+
+    def _stop_watchdog(self) -> None:
+        """停止看门狗线程并等待其退出；可由任意线程安全调用。"""
+        with self._watchdog_lock:
+            thread = self._watchdog_thread
+            self._watchdog_thread = None
+            self._watchdog_stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def _watchdog_loop(self, interval: float) -> None:
+        while not self._watchdog_stop.wait(interval):
+            try:
+                self._watchdog_tick()
+            except Exception as exc:  # noqa: BLE001 - 看门狗自身故障不得影响构建
+                logger.warning("构建看门狗检查失败（已忽略）：error=%s", exc)
+
+    def _watchdog_tick(self) -> None:
+        """单次检查：``building`` 且心跳超过当前阶段阈值则记 warning 并取消。"""
+        with self._build_lock:
+            if not self._building or self._closed:
+                return
+            if self._cancel_event.is_set():
+                return
+            phase = self._build_phase
+            last_heartbeat = self._build_heartbeat_at
+        threshold = self._watchdog_thresholds.get(
+            phase, self._watchdog_default_threshold
+        )
+        if threshold is None:
+            return
+        idle = time.monotonic() - last_heartbeat
+        if idle < threshold:
+            return
+        reason = (
+            f"索引构建在 {phase} 阶段超过 {int(threshold)} 秒无进度，"
+            "看门狗已中止（可从断点续建）"
+        )
+        logger.warning(
+            "构建看门狗触发中止：root=%s phase=%s idle=%.1fs threshold=%.0fs",
+            self._project_root.root,
+            phase,
+            idle,
+            threshold,
+        )
+        self._cancel_reason = reason
+        self._watchdog_triggered = True
+        self._cancel_event.set()
+
     def _end_build(self) -> None:
-        """清除构建期标记与进程级登记项。"""
+        """清除构建期标记与进程级登记项，并停止看门狗。"""
         with self._build_lock:
             self._building = False
             self._first_build = False
@@ -1788,6 +1988,7 @@ class IndexManager:
             progress = _BUILD_REGISTRY.get(self._build_key)
             if progress is not None and progress.owner == id(self):
                 _BUILD_REGISTRY.pop(self._build_key, None)
+        self._stop_watchdog()
 
     def _build_status(self, enumeration: EnumerationResult | None) -> IndexStatus:
         """构造状态快照；``enumeration`` 非空时复用同一次全量枚举结果。"""
@@ -1809,10 +2010,11 @@ class IndexManager:
         )
         if self._rebuilding:
             state = IndexState.BUILDING.value
+        elif self._last_error is not None:
+            # 失败/看门狗中止优先于「无清单」：否则首次构建失败会被误报为 absent。
+            state = IndexState.ERROR.value
         elif manifest is None:
             state = IndexState.ABSENT.value
-        elif self._last_error is not None:
-            state = IndexState.ERROR.value
         elif files_pending > 0:
             state = IndexState.STALE.value
         else:
@@ -1908,10 +2110,15 @@ class IndexManager:
             )
             self._close_bundle(new_bundle)
             new_bundle = None
-        except _Cancelled:
-            logger.info("重建已取消：root=%s", self._project_root.root)
+        except _Cancelled as exc:
+            logger.warning("重建已取消：root=%s", self._project_root.root)
             self._cleanup(new_bundle, new_dir)
-            self._last_error = previous_error
+            if self._watchdog_triggered:
+                # 看门狗中止属于故障态：必须暴露 error + last_error，不得停在 building。
+                self._last_error = str(exc) or "索引重建被看门狗中止"
+            else:
+                # 用户主动取消不代表既有索引损坏，恢复原错误态。
+                self._last_error = previous_error
             self._rebuilding = False
             return self._build_status(None)
         except Exception:  # noqa: BLE001 - rebuild 以状态对象汇报失败
