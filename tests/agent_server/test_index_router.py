@@ -100,7 +100,9 @@ class FakeIndexService:
         self.calls.append(("rebuild", cancel_if_running))
         if self.rebuilding and not cancel_if_running:
             raise Conflict(
-                {"code": "REBUILD_IN_PROGRESS", "message": "该工作区正在重建索引"}
+                {"code": "REBUILD_IN_PROGRESS", "message": "该工作区正在重建索引"},
+                extra={"retryable": True, "hint": "retry_later"},
+                retry_after="5",
             )
         self.rebuilding = True
         return {"accepted": True, "state": "building"}
@@ -329,7 +331,11 @@ def test_index_rebuild_accepted_then_conflict(
         "/api/retrieval/index/rebuild", json={"workspace": str(tmp_path)}
     )
     assert conflict.status_code == 409
-    assert conflict.json()["detail"]["code"] == "REBUILD_IN_PROGRESS"
+    conflict_body = conflict.json()
+    assert conflict_body["detail"]["code"] == "REBUILD_IN_PROGRESS"
+    assert conflict_body["retryable"] is True
+    assert conflict_body["hint"] == "retry_later"
+    assert conflict.headers.get("retry-after") == "5"
 
     restarted = client.post(
         "/api/retrieval/index/rebuild",

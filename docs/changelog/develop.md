@@ -240,3 +240,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **语义约定**：`retryable=True` 仅用于 408/425/429/502/503/504；`hint` 为稳定 key（`retry_later`/`fix_input`/`reconnect`/`resolve_conflict`/`report_error`/`check_reference` 等），供前端本地化。
 - **分支**：`feature/index-error-semantics`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `tests/agent_server/test_error_semantics.py`（每类别携带三字段、可/不可重试分类、detail.code 上提、Retry-After、未捕获异常=INTERNAL/不可重试/error_id）；同步更新既有精确 body 断言（改为保留 detail 语义 + 校验三字段）；`pytest tests/sdk/retrieval` **219 passed**、核心错误相关 6 套件 **145 passed**，git/llm/mcp/meta_profiles/plugins/agent_profiles 各 router 均过（`test_plugins_service` 两例为 Windows 路径分隔符既有红项，与本次无关）；ruff check/format 与 pre-commit（含 pyright）全过。
+## T03 补充（2026-12-12）：构建忙返回 409 + Retry-After
+
+- **问题**：T03 主改动让所有错误响应带 `code/retryable/hint`，但「构建忙的接口返回 409/503 + Retry-After」这条未落实——`REBUILD_IN_PROGRESS` 冲突原先返回 409 却缺 `Retry-After` 头，且 `retryable` 沿 409 默认 false。
+- **改动**：`IndexService._submit_rebuild` 在 `REBUILD_IN_PROGRESS` 冲突时改带 `extra={"retryable": True, "hint": "retry_later"}`、`retry_after="5"`，响应即含 `Retry-After: 5` 且 `retryable=true`（属「构建中/暂时不可用」而非真故障）。
+- **分支**：`feature/index-error-retry-after`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：`test_index_rebuild_accepted_then_conflict` 断言 409 的 `Retry-After: 5` 头 + `retryable=true`/`hint=retry_later`；`test_index_router/test_error_semantics/test_index_service_background/test_domain_errors` **92 passed**，ruff 与 pre-commit（含 pyright）全过。
