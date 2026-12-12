@@ -258,3 +258,12 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **分支**：`feature/index-watchdog`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `tests/sdk/retrieval/test_index_watchdog.py`（4 用例：卡死中止并释放锁、取消后 status=error 可读、取消后续建 files_done 不回退、正常快速构建不误杀）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **240 passed, 2 skipped**；ruff check/format 全过。
 - **已知取舍**：真正永不返回的底层调用无法被协作式取消打断（符合任务书边界「最坏等当前文件处理完成即退出」）；测试用「收到取消信号才返回」的 embedder 忠实覆盖该场景。
+## 2026-12-13 T07：IndexStatus 透出向量待补嵌状态
+
+- **问题**：嵌入失败文件只存在内部清单与日志里（`_vector_failures` / `vector-retry.json`），`IndexStatus` 不暴露，运维页无法感知「ready 但 N 个文件向量待补嵌」。
+- **改动**：
+  - `IndexStatus` 新增三个带默认值字段：`vector_failed_count`（待补嵌文件数）、`vector_retry_attempts`（已补嵌尝试次数）、`last_vector_error`（最近错误文本），旧消费者构造不受影响。
+  - `_mark_vector_failure` 扩展接受 error 参数，三处失败路径（嵌入异常 / 数量不匹配 / upsert 失败）传入实际错误文本；`_clear_vector_failure` 在失败清单清空后复位 `_last_vector_error`，补嵌成功后归零。
+  - `_build_status_light` / `_building_status` / `_build_status` 三个快照构造点统一在 `_vector_retry_lock` 保护下读状态并透出。
+- **分支**：`feature/index-vector-failure-status`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `tests/sdk/retrieval/test_index_vector_failure_status.py`（4 用例：失败可见、补嵌归零、attempts 递增、默认值兼容）；`pytest tests/sdk/retrieval` **227 passed, 2 skipped**；ruff check/format 全过。
