@@ -59,11 +59,12 @@ def test_credential_binding_activation_required_is_retryable():
 
     response = TestClient(app, raise_server_exceptions=False).get("/conversation")
 
+    body = response.json()
     assert response.status_code == 409
-    assert response.json() == {
-        "detail": "credential_binding_activation_required",
-        "retryable": True,
-    }
+    assert body["detail"] == "credential_binding_activation_required"
+    assert body["retryable"] is True
+    assert body["code"] == "CONFLICT"
+    assert body["hint"] == "resolve_conflict"
 
 
 def test_conversation_ownership_lost_is_conflict(tmp_path):

@@ -1119,8 +1119,13 @@ class TestHttpExceptionLogging:
             response = client.get("/__test__/raise_404")
 
         assert response.status_code == 404
-        # 4xx path returns the raw detail (not the sanitized 5xx envelope).
-        assert response.json() == {"detail": "boom from upstream"}
+        # 4xx path returns the raw detail (not the sanitized 5xx envelope) plus
+        # the machine-readable trio.
+        body = response.json()
+        assert body["detail"] == "boom from upstream"
+        assert body["code"] == "NOT_FOUND"
+        assert body["retryable"] is False
+        assert body["hint"] == "check_reference"
 
         api_records = [
             r for r in caplog.records if r.name == "openhands.agent_server.api"

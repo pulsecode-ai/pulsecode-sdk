@@ -349,9 +349,12 @@ def test_activate_with_corrupted_settings_returns_409(client, store, temp_settin
     response = client.post("/api/meta-profiles/q/activate")
 
     assert response.status_code == 409
-    assert response.json() == {
-        "detail": "Settings file is corrupted or encrypted with a different key"
-    }
+    body = response.json()
+    assert body["detail"] == (
+        "Settings file is corrupted or encrypted with a different key"
+    )
+    assert body["code"] == "CONFLICT"
+    assert body["retryable"] is False
     assert str(settings_path) not in response.text
     assert settings_path.read_bytes() == b'{"agent_settings": '
 

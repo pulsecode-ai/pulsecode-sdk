@@ -233,3 +233,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **改动**：`IndexStatus` 新增 `phase`（enumerating/hashing/embedding/lexical/finalizing，非构建期为 null）；进程级 `_BuildProgress` 与实例字段同步 `phase`；`_run_update` 在枚举/哈希/嵌入/词法/收尾各阶段切换时更新；`_building_status` 快照输出 phase（跨实例可见）；TS 客户端 `RetrievalIndexStatus` 增加可选 `phase`。**不新增 chunk 数指标**。
 - **分支**：`feature/index-phase-status`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 2 用例（手动 phase 切换 + gated 构建期 status 返回 phase=embedding）；`pytest tests/sdk/retrieval` **219 passed**；ruff check/format、pre-commit 通过（仅剩 develop 既有 LLMEmbedder 协议 pyright 报错）。
+## 2026-12-12 T03：错误响应语义化（code/retryable/hint 全后端统一）
+
+- **问题**：所有 5xx 在客户端被统一显示为 `Internal Server Error`，错误语义散落在 `detail` 结构里，客户端需自行解析 prose 才能区分类别；构建中/暂时不可用/需处理/真故障无法统一识别。
+- **改动（SDK，全后端统一、向后兼容 additive）**：`agent_server/errors.py` 新增状态码→`code`/`retryable`/`hint` 的唯一默认映射（`default_error_code`/`code_from_detail`/`is_retryable_status`/`hint_for_status`）；`api.py` 的统一错误响应 `_error_response`（4xx、脱敏 5xx、show_detail）与未捕获异常处理器在 `detail` 之外新增这三个顶层字段——`detail` 结构不变，`DomainError.extra` 仍可覆盖（如 credential binding 的 `retryable`）；脱敏 5xx 的三字段仅由状态码派生（不读 `detail.code`，避免泄露），故 503/504 仍 `retryable=True`、500 为 `retryable=False`。`index_router._io_error_response` 同步补齐。422 请求校验错误保持原结构化数组格式（未纳入三字段）。
+- **语义约定**：`retryable=True` 仅用于 408/425/429/502/503/504；`hint` 为稳定 key（`retry_later`/`fix_input`/`reconnect`/`resolve_conflict`/`report_error`/`check_reference` 等），供前端本地化。
+- **分支**：`feature/index-error-semantics`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `tests/agent_server/test_error_semantics.py`（每类别携带三字段、可/不可重试分类、detail.code 上提、Retry-After、未捕获异常=INTERNAL/不可重试/error_id）；同步更新既有精确 body 断言（改为保留 detail 语义 + 校验三字段）；`pytest tests/sdk/retrieval` **219 passed**、核心错误相关 6 套件 **145 passed**，git/llm/mcp/meta_profiles/plugins/agent_profiles 各 router 均过（`test_plugins_service` 两例为 Windows 路径分隔符既有红项，与本次无关）；ruff check/format 与 pre-commit（含 pyright）全过。
