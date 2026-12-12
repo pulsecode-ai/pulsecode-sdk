@@ -243,6 +243,7 @@ def test_index_status_returns_full_snapshot(
         "head_changed",
         "first_build",
         "building_since",
+        "phase",
     }
     assert body["first_build"] is False
     assert body["building_since"] is None
@@ -377,9 +378,14 @@ def test_search_rejects_empty_query_and_invalid_workspace(
         json={"workspace": str(tmp_path), "query": "   "},
     )
     assert empty.status_code == 400
-    assert empty.json() == {
-        "detail": {"code": "EMPTY_QUERY", "message": "query 不能为空"}
+    empty_body = empty.json()
+    assert empty_body["detail"] == {
+        "code": "EMPTY_QUERY",
+        "message": "query 不能为空",
     }
+    assert empty_body["code"] == "EMPTY_QUERY"
+    assert empty_body["retryable"] is False
+    assert empty_body["hint"] == "fix_input"
 
     invalid = client.post(
         "/api/retrieval/search",

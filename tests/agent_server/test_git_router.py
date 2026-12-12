@@ -128,7 +128,7 @@ def test_git_repositories_search_preserves_provider_error_status(client, status_
 
     assert response.status_code == status_code
     if status_code < 500:
-        assert response.json() == {"detail": "GitHub repository search failed"}
+        assert response.json()["detail"] == "GitHub repository search failed"
 
 
 def test_runtime_git_router_excludes_repository_search():

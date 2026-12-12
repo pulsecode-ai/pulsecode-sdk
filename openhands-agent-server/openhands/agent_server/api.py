@@ -57,7 +57,14 @@ from openhands.agent_server.dependencies import (
     check_session_api_key,
     check_workspace_session,
 )
-from openhands.agent_server.errors import GatewayTimeout, status_for
+from openhands.agent_server.errors import (
+    GatewayTimeout,
+    code_from_detail,
+    default_error_code,
+    hint_for_status,
+    is_retryable_status,
+    status_for,
+)
 from openhands.agent_server.experimental_features_router import (
     experimental_features_router,
 )
@@ -861,6 +868,9 @@ def _add_exception_handlers(api: FastAPI) -> None:
             "detail": "Internal Server Error",
             "exception": str(exc),
             "error_id": error_id,
+            "code": "INTERNAL",
+            "retryable": False,
+            "hint": "report_error",
         }
         # In DEBUG mode, include stack trace in response
         if DEBUG:
@@ -917,6 +927,13 @@ def _error_response(
     show_detail: bool = False,
 ) -> JSONResponse:
     """Log an error and hide 5xx details unless the caller marks them safe."""
+    # Additive machine-readable fields a client can branch on without parsing
+    # prose. ``detail`` keeps its shape; ``extra`` may override any of these.
+    semantic: dict[str, object] = {
+        "code": code_from_detail(exc.detail, exc.status_code),
+        "retryable": is_retryable_status(exc.status_code),
+        "hint": hint_for_status(exc.status_code),
+    }
     # Log 4xx errors at info level (expected client errors like auth failures)
     if 400 <= exc.status_code < 500:
         logger.info(
@@ -946,12 +963,18 @@ def _error_response(
         if show_detail:
             return JSONResponse(
                 status_code=exc.status_code,
-                content={"detail": exc.detail},
+                content={"detail": exc.detail, **semantic, **extra},
                 headers=exc.headers,
             )
         content = {
             "detail": "Internal Server Error",
             "exception": str(exc),
+            # A sanitized 5xx hides its detail/exception, but the machine-readable
+            # trio is derived from the status only (never from detail.code) so a
+            # 503/504 still reads as retryable while a 500 reads as internal.
+            "code": default_error_code(exc.status_code),
+            "retryable": is_retryable_status(exc.status_code),
+            "hint": hint_for_status(exc.status_code),
         }
         if DEBUG:
             content["traceback"] = traceback.format_exc()
@@ -966,7 +989,7 @@ def _error_response(
     # exception's headers (e.g. Retry-After, WWW-Authenticate).
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, **extra},
+        content={"detail": exc.detail, **semantic, **extra},
         headers=exc.headers,
     )
 

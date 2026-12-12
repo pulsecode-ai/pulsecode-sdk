@@ -89,42 +89,53 @@ def test_forwarded_status_relays_the_upstream_status() -> None:
 
 
 @pytest.mark.parametrize(
-    ("error", "status", "body"),
+    ("error", "status", "detail", "retryable"),
     [
-        # These three had their own handlers in api.py; the bodies are theirs.
+        # These three had their own handlers in api.py; the details are theirs.
         (
             ConversationRunLimitExceeded(
                 "Conversation run limit reached. Retry the request later."
             ),
             429,
-            {"detail": "Conversation run limit reached. Retry the request later."},
+            "Conversation run limit reached. Retry the request later.",
+            True,
         ),
         (
             ConversationOwnershipLostError(
                 conversation_dir=Path("/tmp/c"), owner_instance_id="a", generation=1
             ),
             409,
-            {
-                "detail": "Conversation is owned by another agent server instance; "
-                "the write was refused"
-            },
+            "Conversation is owned by another agent server instance; "
+            "the write was refused",
+            False,
         ),
         (
             CredentialBindingActivationRequired(
                 "credential_binding_activation_required"
             ),
             409,
-            {"detail": "credential_binding_activation_required", "retryable": True},
+            "credential_binding_activation_required",
+            True,
         ),
-        (ProviderConnectionNotFound("conn-1"), 422, {"detail": "conn-1"}),
+        (ProviderConnectionNotFound("conn-1"), 422, "conn-1", False),
     ],
     ids=["run-limit", "ownership-lost", "binding-activation", "provider-missing"],
 )
 def test_former_special_cases_keep_their_bodies(
-    error: DomainError, status: int, body: dict[str, object]
+    error: DomainError, status: int, detail: str, retryable: bool
 ) -> None:
     response = _client(error).get("/boom")
-    assert (response.status_code, response.json()) == (status, body)
+    body = response.json()
+    # ``detail`` keeps its exact shape; the machine-readable trio is added
+    # alongside it (backward compatible), and ``extra`` can still override
+    # ``retryable`` (binding-activation stays retryable on a 409).
+    assert (response.status_code, body["detail"], body["retryable"]) == (
+        status,
+        detail,
+        retryable,
+    )
+    assert isinstance(body["code"], str) and body["code"]
+    assert isinstance(body["hint"], str) and body["hint"]
 
 
 def test_former_special_cases_keep_their_base_classes() -> None:

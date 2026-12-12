@@ -131,7 +131,16 @@ def _io_error_response(exc: OperationFailed) -> JSONResponse:
         detail = exc.detail
     else:
         detail = {"code": "INDEX_IO_ERROR", "message": str(exc)}
-    return JSONResponse(status_code=500, content={"detail": dict(detail)})
+    body = dict(detail)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": body,
+            "code": str(body.get("code", "INDEX_IO_ERROR")),
+            "retryable": False,
+            "hint": "report_error",
+        },
+    )
 
 
 def _endpoint(name: str) -> Callable[[F], F]:
