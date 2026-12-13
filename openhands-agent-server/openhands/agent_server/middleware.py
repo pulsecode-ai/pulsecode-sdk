@@ -13,12 +13,92 @@ based on path:
   intent).
 """
 
+import contextvars
+import logging
 import os
 import re
+import uuid
 from urllib.parse import urlparse
 
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+_REQUEST_ID_HEADER = "X-Request-ID"
+
+# Request-scoped id shared by the ASGI middleware, the log filter and the
+# uncaught-exception handler. Defaults to None outside an HTTP request.
+_request_id_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "request_id", default=None
+)
+
+
+def get_request_id() -> str | None:
+    """Return the request id bound to the current context, if any."""
+    return _request_id_ctx.get()
+
+
+def new_request_id() -> str:
+    """Generate a fresh 16-char request id."""
+    return uuid.uuid4().hex[:16]
+
+
+class RequestIDMiddleware:
+    """Bind ``X-Request-ID`` to every HTTP request and its context.
+
+    Pure ASGI (not ``BaseHTTPMiddleware``) so streaming responses are not
+    buffered. WebSocket scopes pass through untouched: a connection is
+    tracked by its own connection id, not a request id.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = Headers(scope=scope).get(_REQUEST_ID_HEADER) or new_request_id()
+        token = _request_id_ctx.set(request_id)
+
+        async def send_with_request_id(message: dict[str, object]) -> None:
+            if message["type"] == "http.response.start":
+                # Mutating the raw header list in place keeps streaming
+                # responses intact (no intermediate buffering).
+                MutableHeaders(raw=message["headers"])[_REQUEST_ID_HEADER] = request_id
+            await send(message)  # type: ignore[arg-type]
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            _request_id_ctx.reset(token)
+
+
+class RequestIDLogFilter(logging.Filter):
+    """Append ``[req=<id>]`` to records emitted inside a request context.
+
+    Reads the request id from the context variable, so no existing logger
+    call site needs to change. Outside a request context the record passes
+    through untouched (no log noise). Appending to the format string keeps
+    ``%``-style ``args`` rendering intact. A record object is shared by
+    every handler it reaches, so a per-record guard keeps the tag from
+    being appended once per handler.
+    """
+
+    _TAGGED_ATTR = "request_id_tagged"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        request_id = _request_id_ctx.get()
+        if (
+            request_id
+            and isinstance(record.msg, str)
+            and not getattr(record, self._TAGGED_ATTR, False)
+        ):
+            record.msg = f"{record.msg} [req={request_id}]"
+            setattr(record, self._TAGGED_ATTR, True)
+        return True
 
 
 _WORKSPACE_SESSION_PATH = "/api/auth/workspace-session"
@@ -47,6 +127,10 @@ class LocalhostCORSMiddleware(CORSMiddleware):
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            # Frontend JS can only read response headers the server explicitly
+            # exposes; without this the client cannot correlate errors with
+            # its own request log.
+            expose_headers=[_REQUEST_ID_HEADER],
         )
 
     def is_allowed_origin(self, origin: str) -> bool:

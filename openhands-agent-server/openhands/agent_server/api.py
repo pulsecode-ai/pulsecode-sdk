@@ -81,7 +81,11 @@ from openhands.agent_server.llm_router import llm_router
 from openhands.agent_server.local_secret_resolver import local_secret_resolution
 from openhands.agent_server.mcp_router import mcp_oauth_redirect_router, mcp_router
 from openhands.agent_server.meta_profiles_router import meta_profiles_router
-from openhands.agent_server.middleware import CORSDispatcher
+from openhands.agent_server.middleware import (
+    CORSDispatcher,
+    RequestIDMiddleware,
+    get_request_id,
+)
 from openhands.agent_server.openai.router import (
     check_openai_api_key,
     openai_router,
@@ -590,11 +594,15 @@ class AgentServerApp(FastAPI):
     def build_middleware_stack(self) -> ASGIApp:
         # ServerErrorMiddleware creates unhandled 500 responses outside user
         # middleware, so CORS must wrap the complete stack to decorate them.
+        # RequestIDMiddleware wraps CORS so every response — including CORS
+        # preflights answered inside the dispatcher — carries the id.
         config = server_context_of(self).config
-        return CORSDispatcher(
-            super().build_middleware_stack(),
-            allow_origins=config.allow_cors_origins,
-            allow_origin_regex=config.allow_cors_origin_regex,
+        return RequestIDMiddleware(
+            CORSDispatcher(
+                super().build_middleware_stack(),
+                allow_origins=config.allow_cors_origins,
+                allow_origin_regex=config.allow_cors_origin_regex,
+            )
         )
 
 
@@ -853,7 +861,10 @@ def _add_exception_handlers(api: FastAPI) -> None:
         # Correlation id that ties the 500 a caller receives to the server-side
         # log line (with full traceback) for this failure, so an otherwise
         # opaque 500 can be matched to its traceback in the server logs.
-        error_id = uuid.uuid4().hex
+        # Inside a request, reuse the X-Request-ID so the body error_id and
+        # the response header stay identical; fall back to a fresh uuid when
+        # the exception surfaces outside an HTTP request context.
+        error_id = get_request_id() or uuid.uuid4().hex
         # Always log that we're in the exception handler for debugging
         logger.debug(
             "Exception handler called for %s %s with %s: %s [error_id=%s]",
@@ -1023,7 +1034,9 @@ def create_app(config: Config | None = None) -> FastAPI:
         app.add_middleware(RuntimeDispatchMiddleware)
     # CORS is not added as user middleware here: AgentServerApp wraps the
     # complete stack (including ServerErrorMiddleware) in CORSDispatcher so
-    # unhandled 500 responses also carry CORS headers.
+    # unhandled 500 responses also carry CORS headers. RequestIDMiddleware
+    # wraps that dispatcher as the outermost layer so every response,
+    # including CORS preflights, echoes X-Request-ID.
     _add_exception_handlers(app)
 
     return app

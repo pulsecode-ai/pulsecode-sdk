@@ -435,7 +435,10 @@ def test_unhandled_errors_preserve_cors_policy(path, origin, allowed):
 
     assert response.status_code == 500
     assert response.json()["detail"] == "Internal Server Error"
-    assert len(response.json()["error_id"]) == 32
+    # T10: inside a request the error_id reuses the X-Request-ID, so the
+    # 500 body and the response header stay correlated.
+    assert response.json()["error_id"] == response.headers["x-request-id"]
+    assert len(response.json()["error_id"]) == 16
     if allowed:
         assert response.headers["access-control-allow-origin"] == origin
         assert response.headers["access-control-allow-credentials"] == "true"

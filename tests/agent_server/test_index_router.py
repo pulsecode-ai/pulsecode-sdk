@@ -246,6 +246,9 @@ def test_index_status_returns_full_snapshot(
         "first_build",
         "building_since",
         "phase",
+        "vector_failed_count",
+        "vector_retry_attempts",
+        "last_vector_error",
     }
     assert body["first_build"] is False
     assert body["building_since"] is None
