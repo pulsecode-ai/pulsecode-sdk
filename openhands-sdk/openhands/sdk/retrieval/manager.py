@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import threading
@@ -33,11 +34,11 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
 )
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from filelock import FileLock
 
@@ -143,6 +144,14 @@ _CHECKPOINT_MEDIUM_LIMIT = 5000
 _CHECKPOINT_MEDIUM_EVERY = 200
 _CHECKPOINT_LARGE_EVERY = 500
 _CHECKPOINT_MIN_SECONDS = 30.0
+# T11 三路并行：两个有界工作队列的容量（满则生产者阻塞，形成背压）。
+_PIPELINE_QUEUE_MAX = 256
+# 向量通道消费者数（与 T05 嵌入池默认 2 worker 对齐）。
+_VECTOR_PIPELINE_WORKERS = 2
+# 本地 worker 每处理 N 个文件落盘一次批次，控制内存峰值。
+_PIPELINE_LOCAL_FLUSH_EVERY = 200
+# 生产者等待通道排空时周期性保存 checkpoint 的间隔（秒）。
+_PIPELINE_CHECKPOINT_INTERVAL = 30.0
 # 非持锁线程等待 _guard() 的上限；构建期间撞锁的调用快失败而非无限排队。
 GUARD_WAIT_SECONDS = 5.0
 # 命中 stale 的定向刷新在后台去抖合并，避免检索热路径同步写索引。
@@ -417,6 +426,34 @@ class _Bundle:
     vector: VectorIndex
 
 
+@dataclass(slots=True)
+class _PipelineJob:
+    """T11 三路流水线的单文件作业：本地通道与向量通道各自消费自己的队列。
+
+    ``kind``：
+
+    - ``"upsert"``：本地通道——词法重索引 + 图重建 + filelist 记录；
+    - ``"delete"``：本地通道——词法/图删除 + filelist 记录（DELETE 变更）；
+    - ``"vector_upsert"``：向量通道——嵌入 + chroma upsert；
+    - ``"vector_delete"``：向量通道——按已记录 chunk id 删除向量。
+    """
+
+    kind: str
+    relpath: str = ""
+    text: str = ""
+    chunks: list[Chunk] = field(default_factory=list)
+    record: FileRecord | None = None
+    change: FileChange | None = None
+
+
+class _PipelineState(TypedDict):
+    """T11 流水线共享状态：本地完成数、已推进前缀、向量完成集合。"""
+
+    local: int
+    announced: int
+    vector_done: set[str]
+
+
 class _Cancelled(Exception):
     """内部信号：重建被 :meth:`IndexManager.cancel` 中止。"""
 
@@ -535,12 +572,14 @@ class IndexManager:
         self._build_key = os.path.normcase(str(self._project_root.root))
         self._closed = False
         self._last_error: str | None = None
-        self._vector_pending = 0
+        self._vector_pending: int = 0
         self._vector_failures: set[str] = set()
         self._vector_retry_attempts = 0
         self._last_vector_error: str | None = None
         self._vector_retry_timer: threading.Timer | None = None
         self._vector_retry_lock = threading.Lock()
+        # 向量通道多 worker 共享的待补嵌计数与 chunk id 映射（T11）。
+        self._vector_channel_lock = threading.Lock()
         self._vector_retry_path = paths.root / "vector-retry.json"
         self._load_vector_failures()
         self._chunk_ids_by_path: dict[str, set[str]] = {}
@@ -856,7 +895,7 @@ class IndexManager:
 
         counts = {"added": 0, "modified": 0, "deleted": 0, "touched": 0, "skipped": 0}
         applied: list[FileChange] = []
-        records: dict[str, FileRecord] = {}
+        records: list[FileRecord] = []
         affected: set[str] = set()
         lexical_batches: list[tuple[str, list[Chunk]]] = []
         indexed_at = _utc_now()
@@ -874,6 +913,63 @@ class IndexManager:
         resume_base = checkpoint.files_done if checkpoint is not None else 0
         if resume_base > 0:
             self._seed_build_progress(resume_base)
+        # T11 三路并行：生产者（本线程）逐文件读文本+切块后投递到两个有界队列；
+        # 本地 worker 独占 lexical/graph/filelist 状态（SQLite 单线程，避免跨
+        # 线程连接）；向量通道 2 个 worker 并发消费（嵌入并发由嵌入池承载，
+        # chroma 写入在 _upsert_vectors 内串行化）。落盘以前缀语义推进。
+        local_q: queue.Queue = queue.Queue(maxsize=_PIPELINE_QUEUE_MAX)
+        vector_q: queue.Queue = queue.Queue(maxsize=_PIPELINE_QUEUE_MAX)
+        local_done = threading.Event()
+        vector_done = threading.Event()
+        pipeline_state: _PipelineState = {
+            "local": 0,
+            "announced": 0,
+            "vector_done": set(),
+        }
+        pipeline_lock = threading.Lock()
+        vector_enabled = self._vector_available()
+        local_thread = threading.Thread(
+            target=self._pipeline_local_worker,
+            args=(
+                bundle,
+                local_q,
+                applied,
+                records,
+                affected,
+                lexical_batches,
+                counts,
+                base_dir,
+                local_done,
+                pipeline_state,
+                pipeline_lock,
+                vector_enabled,
+            ),
+            name="index-local-worker",
+            daemon=True,
+        )
+        vector_threads = [
+            threading.Thread(
+                target=self._pipeline_vector_worker,
+                args=(
+                    bundle,
+                    vector_q,
+                    vector_done,
+                    applied,
+                    pipeline_state,
+                    pipeline_lock,
+                    vector_enabled,
+                ),
+                name=f"index-vector-worker-{index}",
+                daemon=True,
+            )
+            for index in range(_VECTOR_PIPELINE_WORKERS)
+        ]
+        local_thread.start()
+        if vector_enabled:
+            for thread in vector_threads:
+                thread.start()
+        else:
+            vector_done.set()
         self._set_build_phase("embedding")
         try:
             for change in changes:
@@ -883,8 +979,6 @@ class IndexManager:
                     ChangeKind.DELETE,
                 ):
                     self._touch_build_heartbeat()
-                else:
-                    self._advance_build_progress()
                 processed += 1
                 should_checkpoint = self._should_checkpoint(
                     processed, checkpoint_every, last_checkpoint
@@ -894,61 +988,65 @@ class IndexManager:
                     and (time.monotonic() - last_heartbeat)
                     >= self._build_heartbeat_interval
                 )
-                if should_checkpoint:
-                    self._flush_index_batches(
-                        bundle, applied, records, lexical_batches, base_dir
-                    )
-                    last_checkpoint = time.monotonic()
                 if checkpoint is not None and (should_checkpoint or heartbeat_due):
                     # 心跳：进度推进时刷新落盘 ``updated_at``，让跨进程/重启也能
                     # 判断构建是否仍在推进，并为看门狗提供可读依据。
                     checkpoint = replace(
                         checkpoint,
-                        phase="embedding",
+                        phase=self._current_build_phase(),
                         files_done=self._current_build_done(),
                         updated_at=_utc_now(),
                     )
                     self._save_build_checkpoint(checkpoint)
                     last_heartbeat = time.monotonic()
+                if should_checkpoint:
+                    last_checkpoint = time.monotonic()
 
                 if change.kind is ChangeKind.SKIP:
                     counts["skipped"] += 1
-                    applied.append(change)
                     continue
                 if change.kind is ChangeKind.TOUCH:
                     counts["touched"] += 1
-                    applied.append(change)
                     continue
                 if change.kind is ChangeKind.DELETE:
-                    self._delete_file(bundle, change.relpath)
                     counts["deleted"] += 1
-                    applied.append(change)
+                    self._submit_pipeline_job(
+                        local_q,
+                        _PipelineJob("delete", relpath=change.relpath, change=change),
+                    )
+                    if vector_enabled:
+                        self._submit_pipeline_job(
+                            vector_q,
+                            _PipelineJob("vector_delete", relpath=change.relpath),
+                        )
                     continue
 
                 try:
                     text = self._read_text(change.relpath)
                 except OSError:
                     # 枚举与读取之间文件消失：降级为删除，避免残留失效记录。
-                    self._delete_file(bundle, change.relpath)
                     counts["deleted"] += 1
-                    applied.append(
-                        FileChange(
-                            ChangeKind.DELETE,
-                            change.relpath,
-                            change.size,
-                            change.mtime_ns,
-                        )
+                    synthetic = FileChange(
+                        ChangeKind.DELETE,
+                        change.relpath,
+                        change.size,
+                        change.mtime_ns,
                     )
+                    self._submit_pipeline_job(
+                        local_q,
+                        _PipelineJob(
+                            "delete", relpath=change.relpath, change=synthetic
+                        ),
+                    )
+                    if vector_enabled:
+                        self._submit_pipeline_job(
+                            vector_q,
+                            _PipelineJob("vector_delete", relpath=change.relpath),
+                        )
                     continue
 
                 chunks = chunk_file(change.relpath, text)
-                lexical_batches.append((change.relpath, chunks))
-                bundle.graph.remove_file(change.relpath)
-                bundle.graph.add_file(change.relpath, text)
-                if self._vector_available():
-                    self._upsert_vectors(bundle, change.relpath, chunks)
-
-                records[change.relpath] = FileRecord(
+                record = FileRecord(
                     relpath=change.relpath,
                     mtime_ns=change.mtime_ns or 0,
                     size=change.size or 0,
@@ -957,19 +1055,68 @@ class IndexManager:
                     chunk_count=len(chunks),
                     indexed_at=indexed_at,
                 )
-                applied.append(change)
-                affected.add(change.relpath)
-                if change.kind is ChangeKind.ADD:
-                    counts["added"] += 1
-                else:
-                    counts["modified"] += 1
-                    self._extend_affected(bundle, change.relpath, affected)
+                self._submit_pipeline_job(
+                    local_q,
+                    _PipelineJob(
+                        "upsert",
+                        relpath=change.relpath,
+                        text=text,
+                        chunks=chunks,
+                        record=record,
+                        change=change,
+                    ),
+                )
+                if vector_enabled:
+                    self._submit_pipeline_job(
+                        vector_q,
+                        _PipelineJob(
+                            "vector_upsert", relpath=change.relpath, chunks=chunks
+                        ),
+                    )
 
+            # 通道排空：等两个 worker 收尾，仅检查取消与周期 checkpoint。
+            # 注意：不得在此刷新心跳——嵌入阶段的推进信号必须来自向量 worker
+            # 的真实完成，否则看门狗会把「向量卡死」误判为「仍在推进」。
+            self._raise_if_cancelled()
+            self._submit_pipeline_job(local_q, None)
+            if vector_enabled:
+                for _ in range(_VECTOR_PIPELINE_WORKERS):
+                    self._submit_pipeline_job(vector_q, None)
+            last_drain_checkpoint = time.monotonic()
+            while not (local_done.is_set() and vector_done.is_set()):
+                self._raise_if_cancelled()
+
+                if (
+                    checkpoint is not None
+                    and time.monotonic() - last_drain_checkpoint
+                    >= _PIPELINE_CHECKPOINT_INTERVAL
+                ):
+                    last_drain_checkpoint = time.monotonic()
+                    checkpoint = replace(
+                        checkpoint,
+                        phase=self._current_build_phase(),
+                        files_done=self._current_build_done(),
+                        updated_at=_utc_now(),
+                    )
+                    self._save_build_checkpoint(checkpoint)
+                time.sleep(0.05)
+            local_thread.join()
+            for thread in vector_threads:
+                if thread.is_alive():
+                    thread.join()
             # 单文件项目：循环结束后若已收到取消信号，仍须在写 manifest 前退出。
             self._raise_if_cancelled()
             self._set_build_phase("lexical")
-            self._flush_index_batches(
-                bundle, applied, records, lexical_batches, base_dir
+            with pipeline_lock:
+                vector_done = pipeline_state["vector_done"]
+            self._flush_index_prefix(
+                bundle,
+                applied,
+                records,
+                lexical_batches,
+                base_dir,
+                vector_done,
+                vector_enabled,
             )
             self._set_build_phase("finalizing")
             self._write_manifest(
@@ -978,12 +1125,48 @@ class IndexManager:
             if checkpoint is not None:
                 self._clear_build_checkpoint()
         except _Cancelled:
-            # 协作式取消：先把已处理批次落盘并保存进度，再向上抛出让 finally
-            # 释放锁；下次 ensure 命中 checkpoint 即可续建（不 reset、不回退）。
-            self._persist_cancelled_progress(
-                bundle, applied, records, lexical_batches, base_dir, checkpoint
+            # 协作式取消：worker 侧已做前缀落盘，这里补一次（幂等）并保存进度，
+            # 再向上抛出让 finally 释放锁；下次 ensure 命中 checkpoint 续建
+            # （不 reset、不回退，未落盘文件重做）。
+            self._stop_pipeline(
+                local_q,
+                vector_q,
+                local_thread,
+                vector_threads,
+                vector_enabled,
             )
+            with pipeline_lock:
+                vector_done = pipeline_state["vector_done"]
+            try:
+                self._flush_index_prefix(
+                    bundle,
+                    applied,
+                    records,
+                    lexical_batches,
+                    base_dir,
+                    vector_done,
+                    vector_enabled,
+                )
+            except Exception as exc:  # noqa: BLE001 - 落盘失败不应覆盖取消语义
+                logger.warning("取消时落盘部分索引失败（已忽略）：error=%s", exc)
+            if checkpoint is not None:
+                self._save_build_checkpoint(
+                    replace(
+                        checkpoint,
+                        phase=self._current_build_phase(),
+                        files_done=self._current_build_done(),
+                        updated_at=_utc_now(),
+                    )
+                )
             raise
+        finally:
+            self._stop_pipeline(
+                local_q,
+                vector_q,
+                local_thread,
+                vector_threads,
+                vector_enabled,
+            )
         result = UpdateResult(
             added=counts["added"],
             modified=counts["modified"],
@@ -1004,6 +1187,238 @@ class IndexManager:
             result.took_ms,
         )
         return result, enumeration if changed_paths is None else None
+
+    def _submit_pipeline_job(
+        self, queue_: queue.Queue, job: _PipelineJob | None
+    ) -> None:
+        """投递流水线作业；队列满时阻塞并协作式检查取消（背压）。"""
+        while True:
+            try:
+                queue_.put(job, timeout=0.5)
+                return
+            except queue.Full:
+                self._raise_if_cancelled()
+
+    def _stop_pipeline(
+        self,
+        local_q: queue.Queue,
+        vector_q: queue.Queue,
+        local_thread: threading.Thread,
+        vector_threads: list[threading.Thread],
+        vector_enabled: bool,
+    ) -> None:
+        """向存活的 worker 投递停止哨兵并等待退出（正常/取消/异常路径兜底）。"""
+        sentinel_counts = ((local_q, 1), (vector_q, len(vector_threads)))
+        for queue_, count in sentinel_counts:
+            if not vector_enabled and queue_ is vector_q:
+                continue
+            for _ in range(count):
+                try:
+                    queue_.put(None, timeout=0.5)
+                except queue.Full:
+                    pass
+        for thread in (local_thread, *vector_threads):
+            if thread is not threading.current_thread() and thread.is_alive():
+                thread.join(timeout=5.0)
+
+    def _announce_pipeline_progress(
+        self,
+        applied: list[FileChange],
+        state: _PipelineState,
+        lock: threading.Lock,
+        vector_enabled: bool,
+    ) -> None:
+        """文件双通道都完成后才推进构建进度（语义同串行版的逐文件完成）。
+
+        向量通道多消费者乱序完成，以「最长已完成前缀」计：跳过首个未在
+        ``state["vector_done"]`` 的文件；向量通道不可用时以本地完成数计。
+        """
+        with lock:
+            prefix = (
+                len(applied)
+                if not vector_enabled
+                else self._vector_prefix_locked(applied, state["vector_done"])
+            )
+            if prefix <= state["announced"]:
+                return
+            state["announced"] = prefix
+        self._advance_build_progress()
+
+    @staticmethod
+    def _vector_prefix_locked(applied: list[FileChange], vector_done: set[str]) -> int:
+        """最长已完成前缀：首个向量未完成的文件之前的所有文件。"""
+        prefix = 0
+        for change in applied:
+            if change.relpath not in vector_done:
+                break
+            prefix += 1
+        return prefix
+
+    def _flush_index_prefix(
+        self,
+        bundle: _Bundle,
+        applied: list[FileChange],
+        records: list[FileRecord],
+        lexical_batches: list[tuple[str, list[Chunk]]],
+        base_dir: Path,
+        vector_done: set[str],
+        vector_enabled: bool,
+    ) -> None:
+        """按向量通道完成集合落盘前缀，保证 filelist/词法/图与向量状态一致。
+
+        两个通道按相同文件序投递；向量通道多消费者时可乱序完成，故以
+        「首个向量未完成的文件」为界落盘，其余留待向量追平（或取消后续建
+        重做）后再写，避免 filelist 已记而向量缺失的不一致窗口。
+        ``vector_enabled`` 为 False 时整体落盘。
+        """
+        total = len(applied)
+        prefix = (
+            total
+            if not vector_enabled
+            else self._vector_prefix_locked(applied, vector_done)
+        )
+        if prefix <= 0:
+            return
+        prefix_applied = applied[:prefix]
+        prefix_records = {record.relpath: record for record in records[:prefix]}
+        prefix_lexical = lexical_batches[:prefix]
+        if prefix_lexical:
+            bundle.lexical.reindex_files(prefix_lexical)
+        if prefix_applied:
+            bundle.fh.apply(prefix_applied, prefix_records)
+        _write_json_atomic(base_dir / _GRAPH_FILENAME, bundle.graph.to_dict())
+        del applied[:prefix]
+        del records[:prefix]
+        del lexical_batches[:prefix]
+
+    def _pipeline_local_worker(
+        self,
+        bundle: _Bundle,
+        queue_: queue.Queue,
+        applied: list[FileChange],
+        records: list[FileRecord],
+        affected: set[str],
+        lexical_batches: list[tuple[str, list[Chunk]]],
+        counts: dict[str, int],
+        base_dir: Path,
+        done: threading.Event,
+        state: _PipelineState,
+        lock: threading.Lock,
+        vector_enabled: bool,
+    ) -> None:
+        """本地通道：词法重索引 + 图重建 + filelist 记录（单线程独占索引状态）。
+
+        累积在有序结构里，落盘统一走 :meth:`_flush_index_prefix` 前缀语义；
+        每处理 N 个文件尝试落盘一次控制内存；任何单文件异常只跳过该文件，
+        不中止整轮构建。收尾（含取消）同样只做前缀落盘并置完成事件。
+        """
+        processed = 0
+        try:
+            while not self._cancel_event.is_set():
+                try:
+                    job = queue_.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if job is None:
+                    return
+                try:
+                    if job.kind == "delete":
+                        bundle.lexical.delete_file(job.relpath)
+                        bundle.graph.remove_file(job.relpath)
+                        applied.append(job.change)
+                    else:
+                        lexical_batches.append((job.relpath, job.chunks))
+                        bundle.graph.remove_file(job.relpath)
+                        bundle.graph.add_file(job.relpath, job.text)
+                        records.append(job.record)
+                        applied.append(job.change)
+                        affected.add(job.relpath)
+                        if job.change is not None and job.change.kind is ChangeKind.ADD:
+                            counts["added"] += 1
+                        else:
+                            counts["modified"] += 1
+                            self._extend_affected(bundle, job.relpath, affected)
+                    processed += 1
+                    with lock:
+                        state["local"] += 1
+                    self._announce_pipeline_progress(
+                        applied, state, lock, vector_enabled
+                    )
+                    if processed % _PIPELINE_LOCAL_FLUSH_EVERY == 0:
+                        with lock:
+                            vector_done = state["vector_done"]
+                        self._flush_index_prefix(
+                            bundle,
+                            applied,
+                            records,
+                            lexical_batches,
+                            base_dir,
+                            vector_done,
+                            vector_enabled,
+                        )
+                except Exception as exc:  # noqa: BLE001 - 单文件失败不得中止整轮构建
+                    logger.warning(
+                        "本地通道处理失败（跳过该文件）：relpath=%s error=%s",
+                        job.relpath,
+                        exc,
+                    )
+        finally:
+            try:
+                with lock:
+                    vector_done = state["vector_done"]
+                self._flush_index_prefix(
+                    bundle,
+                    applied,
+                    records,
+                    lexical_batches,
+                    base_dir,
+                    vector_done,
+                    vector_enabled,
+                )
+            except Exception as exc:  # noqa: BLE001 - 收尾落盘失败不影响取消语义
+                logger.warning("本地通道收尾落盘失败：error=%s", exc)
+            done.set()
+
+    def _pipeline_vector_worker(
+        self,
+        bundle: _Bundle,
+        queue_: queue.Queue,
+        done: threading.Event,
+        applied: list[FileChange],
+        state: _PipelineState,
+        lock: threading.Lock,
+        vector_enabled: bool,
+    ) -> None:
+        """向量通道（可多消费者）：嵌入（池内并发）+ chroma upsert 落盘。"""
+        try:
+            while not self._cancel_event.is_set():
+                try:
+                    job = queue_.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if job is None:
+                    return
+                try:
+                    if job.kind == "vector_delete":
+                        with self._vector_channel_lock:
+                            ids = self._chunk_ids_by_path.pop(job.relpath, None)
+                        if ids:
+                            bundle.vector.delete(sorted(ids))
+                    else:
+                        self._upsert_vectors(bundle, job.relpath, job.chunks)
+                    with lock:
+                        state["vector_done"].add(job.relpath)
+                    self._announce_pipeline_progress(
+                        applied, state, lock, vector_enabled
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单文件失败不得中止整轮构建
+                    logger.warning(
+                        "向量通道处理失败（跳过该文件）：relpath=%s error=%s",
+                        job.relpath,
+                        exc,
+                    )
+        finally:
+            done.set()
 
     def _delete_file(self, bundle: _Bundle, relpath: str) -> None:
         bundle.lexical.delete_file(relpath)
@@ -1031,7 +1446,8 @@ class IndexManager:
                 dropped,
                 MAX_EMBED_CHARS,
             )
-            self._vector_pending += dropped
+            with self._vector_channel_lock:
+                self._vector_pending += dropped
         if not embeddable:
             return
         texts = [chunk.body for chunk in embeddable]
@@ -1044,7 +1460,8 @@ class IndexManager:
                 relpath,
                 exc,
             )
-            self._vector_pending += len(embeddable)
+            with self._vector_channel_lock:
+                self._vector_pending += len(embeddable)
             self._mark_vector_failure(relpath, str(exc))
             return
         if len(embeddings) != len(embeddable):
@@ -1058,7 +1475,8 @@ class IndexManager:
                 len(embeddable),
                 len(embeddings),
             )
-            self._vector_pending += len(embeddable)
+            with self._vector_channel_lock:
+                self._vector_pending += len(embeddable)
             self._mark_vector_failure(relpath, mismatch)
             return
 
@@ -1079,10 +1497,12 @@ class IndexManager:
             bundle.vector.upsert(ids, texts, metadatas, embeddings)
         except Exception as exc:  # noqa: BLE001
             logger.warning("向量写入失败：relpath=%s error=%s", relpath, exc)
-            self._vector_pending += len(embeddable)
+            with self._vector_channel_lock:
+                self._vector_pending += len(embeddable)
             self._mark_vector_failure(relpath, str(exc))
             return
-        self._chunk_ids_by_path[relpath] = set(ids)
+        with self._vector_channel_lock:
+            self._chunk_ids_by_path[relpath] = set(ids)
         self._clear_vector_failure(relpath)
 
     def _load_vector_failures(self) -> None:

@@ -14,8 +14,9 @@ from openhands.sdk.retrieval.manager import IndexManager
 class _HangingEmbedder:
     """可解除阻塞的「卡死」嵌入器。
 
-    默认在 ``embed`` 中阻塞，直到构建收到看门狗取消信号才返回，模拟一个
-    「永不返回」的后端；协作式取消后由 ``_run_update`` 在下一个检查点退出。
+    首个 ``embed`` 正常返回（让流水线至少完成一个文件），之后阻塞直到构建
+    收到看门狗取消信号才返回，模拟一个「永不返回」的后端；协作式取消后由
+    ``_run_update`` 在下一个检查点退出。
     """
 
     model_id = "hanging"
@@ -25,9 +26,11 @@ class _HangingEmbedder:
         self.entered = threading.Event()
         self.cancel_event: threading.Event | None = None
         self.hang = True
+        self.calls = 0
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        if self.hang:
+        self.calls += 1
+        if self.hang and self.calls > 1:
             self.entered.set()
             assert self.cancel_event is not None
             self.cancel_event.wait(10)

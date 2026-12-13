@@ -312,3 +312,17 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **测试**：新增 `tests/sdk/retrieval/test_pooled_embedder.py`（13 用例：顺序性/一致性拒绝/单 key 退化/拆批重试/AIMD 冷却/close 幂等/多线程并发/多 key 构造/缺 key 报错）；`test_vector.py` 退避期望更新为 1/2/4s 钳制口径（jitter 容差断言）。
 - **分支**：`feature/embed-concurrency`（SDK，--no-ff 合回 develop）。
 - **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py -q` **263 passed**；`ruff check/format --check` 通过；`pre-commit`（含 pyright）全过。离线矩阵吞吐待重启 agent-server 后真机复核。
+## 2026-12-14 T11 三路并行构建：生产者-消费者流水线
+
+- **问题**：`_run_update` 逐文件串行处理（词法→图→向量），词法/图先完成也要等向量追平；T05 嵌入池已就绪但 `_run_update` 仍单线程消费，无法让本地通道与向量通道重叠。
+- **改动**：`manager.py` 重写 `_run_update` 为三路流水线：
+  - 生产者（主线程）：枚举 + hash diff 后逐文件读文本 + 切块，投递到两个有界队列（`_PIPELINE_QUEUE_MAX=256` 背压）；
+  - 本地 worker（1 个）：lexical 分批写入 + graph 内存构建 + filelist 记录（SQLite 单线程独占，避免跨线程连接问题）；每处理 200 文件尝试前缀落盘（`_PIPELINE_LOCAL_FLUSH_EVERY`）；
+  - 向量通道（2 个 worker，`_VECTOR_PIPELINE_WORKERS=2`）：embed（并发由 T05 池承载）+ chroma upsert（`_upsert_vectors` 内串行化）；`_vector_channel_lock` 保护 `_vector_pending` 与 `_chunk_ids_by_path` 共享状态；
+  - 前缀落盘不变量：两通道按相同文件序投递；向量多消费者可乱序完成，以「首个向量未完成的文件」为界落盘（`vector_done` 是 relpath 集合），避免 filelist 已记而向量缺失的不一致窗口；
+  - 进度语义：文件双通道都完成才 `_advance_build_progress()`；排空循环不刷新心跳（看门狗推进信号必须来自向量 worker 真实完成）；
+  - `_PipelineState` TypedDict（`local`/`announced`/`vector_done`）替代 `dict[str, int | set[str]]` 修复类型错误；
+  - `_stop_pipeline` 投递 `len(vector_threads)` 个哨兵；正常排空路径同步修复（之前只投递 1 个哨兵导致多 worker 挂起）。
+- **测试**：新增 `tests/sdk/retrieval/test_index_pipeline.py`（2 用例：慢向量通道重叠计时 + 向量失败隔离）；`test_index_watchdog.py` 的 `_HangingEmbedder` 注入适配新进度语义；`test_manager.py` 门控构建测试 `files_indexed` 期望从 `>=1` 改为 `>=0`（双通道完成语义）。
+- **分支**：`feature/index-parallel-channels`（SDK，--no-ff 合回 develop）。
+- **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py -q` **266 passed, 2 skipped**；`ruff check/format --check` 通过；`pre-commit`（含 pyright 0 errors）全过。

@@ -400,7 +400,9 @@ def test_status_reports_first_build_without_blocking(repo: Path) -> None:
             assert status.first_build is True
             assert status.building_since is not None
             assert status.files_total == 3
-            assert 1 <= status.files_indexed <= 3
+            # 新流水线进度语义：文件双通道（本地+向量）都完成才推进
+            # files_indexed。嵌入器被门控阻塞时向量通道无完成，files_indexed=0。
+            assert 0 <= status.files_indexed <= 3
         finally:
             embedder.unblock()
             thread.join(30)
