@@ -293,3 +293,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **边界**：不设构建超时放行（失败/取消即解除）；首建不加门禁（coding 照常）；索引状态对用户完全不可见（首建期间无任何索引提示）；不新增 file_read 采集。
 - **分支**：`feature/index-incremental-gate`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `tests/sdk/retrieval/test_incremental_gate.py`（7 用例：登记检测/首建不门禁/增量阻塞至登记消失/失败释放/多会话一致等待/用户取消立即解除/等待期间不持锁无死锁）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **251 passed, 2 skipped**；agent 相关冒烟 16 passed；ruff check/format 与 pre-commit（含 pyright，仅剩 develop 基线 3 个既有错误）全过。
+## 2026-12-13 T12 前端配套：思考区纯展示「增量索引更新中」
+
+- **问题**：T12 SDK 已在门控等待期间推送 `ConversationStateUpdateEvent(key="retrieval_index_gate", value.state=waiting/resumed)`，前端此前把所有非 goal 的状态更新事件过滤掉，用户看不到「为什么工具调用被挂起」。
+- **改动**：前端新增 `RetrievalIndexGateState` 类型与 `isRetrievalIndexGateConversationStateUpdateEvent` 守卫；`should-render-event.ts` 仅放行 `state="waiting"`（`resumed` 不渲染、提示随事件消失）；`event-message.tsx` 在思考折叠面板区渲染 `RetrievalIndexGateNotice`（ muted 文案 + 旋转图标，纯展示、无交互、不进模型上下文——事件本身是框架事件）；16 locale 新增 `RETRIEVAL_INDEX$BUILDING`。
+- **分支**：`feature/retrieval-index-gate-ui`（前端仓，从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `should-render-event.test.ts`（4 用例：waiting 放行/resumed 隐藏/其它状态更新隐藏/goal active 回归）与 `retrieval-index-gate-notice.test.tsx`（渲染译文与 testid）；`event-service.api.test.ts` 回归 15 passed；`tsc --noEmit` 0 错误、eslint（全改动文件）0 错误、prettier 全过。
