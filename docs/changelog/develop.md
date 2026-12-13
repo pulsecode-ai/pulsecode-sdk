@@ -299,3 +299,16 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **改动**：前端新增 `RetrievalIndexGateState` 类型与 `isRetrievalIndexGateConversationStateUpdateEvent` 守卫；`should-render-event.ts` 仅放行 `state="waiting"`（`resumed` 不渲染、提示随事件消失）；`event-message.tsx` 在思考折叠面板区渲染 `RetrievalIndexGateNotice`（ muted 文案 + 旋转图标，纯展示、无交互、不进模型上下文——事件本身是框架事件）；16 locale 新增 `RETRIEVAL_INDEX$BUILDING`。
 - **分支**：`feature/retrieval-index-gate-ui`（前端仓，从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `should-render-event.test.ts`（4 用例：waiting 放行/resumed 隐藏/其它状态更新隐藏/goal active 回归）与 `retrieval-index-gate-notice.test.tsx`（渲染译文与 testid）；`event-service.api.test.ts` 回归 15 passed；`tsc --noEmit` 0 错误、eslint（全改动文件）0 错误、prettier 全过。
+
+## 2026-12-13 T05 embedding 并发化：PooledEmbedder 多实例批池
+
+- **问题**：`IndexManager._run_update` 逐文件串行调用单实例 `LLMEmbedder.embed`，词法/图先完成也要等向量追平；实测基线约 0.55 文件/秒（D9）。
+- **改动**：`vector.py` 新增 `PooledEmbedder`（实现 `Embedder` 协议）与 `build_pooled_embedder()` 工厂：
+  - 池 = N 个独立 `LLMEmbedder` 实例（各自 httpx 连接池，无锁争用），每实例一个 daemon worker 线程 + 全局批队列轮转分发；key 取 `SILICONFLOW_API_KEYS`（逗号分隔）回退 `SILICONFLOW_API_KEY`，池大小 = `min(2, key 数)`，单 key 退化为 1 worker 串行；
+  - `embed(texts)` 按当前批量（64↔128）切批入队、严格按输入顺序拼接（批乱序不错位）；构造强制校验池内 model_id/dimension 一致，不一致拒绝；
+  - 单实例参数按定稿：35s 超时、3 次退避 1/2/4s + 0–30% jitter（`_sleep_backoff` 钳制防越界）、400 独立 2 次、`Retry-After` ≤35s、批失败二分到最小 8 条再逐条，单条仍失败抛 `EmbeddingError`（调用方按文件粒度兜底）；
+  - AIMD 带护栏：连续 3 次批级失败 → 并发降 1 + 冷却 60s；每 200 成功批 +1（上限池大小）；p95 <10s 批量升 128、>20s 回落 64；
+  - `close()` 幂等关闭实例；`manager.py` `_build_default_embedder()` 改为返回嵌入池（与 IndexService 的 8 个 API worker 隔离）。
+- **测试**：新增 `tests/sdk/retrieval/test_pooled_embedder.py`（13 用例：顺序性/一致性拒绝/单 key 退化/拆批重试/AIMD 冷却/close 幂等/多线程并发/多 key 构造/缺 key 报错）；`test_vector.py` 退避期望更新为 1/2/4s 钳制口径（jitter 容差断言）。
+- **分支**：`feature/embed-concurrency`（SDK，--no-ff 合回 develop）。
+- **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py -q` **263 passed**；`ruff check/format --check` 通过；`pre-commit`（含 pyright）全过。离线矩阵吞吐待重启 agent-server 后真机复核。

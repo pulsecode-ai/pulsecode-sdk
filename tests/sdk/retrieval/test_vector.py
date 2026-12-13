@@ -260,7 +260,7 @@ def test_llm_embedder_exhausts_retries_then_raises(
 
 
 def test_llm_embedder_backoff_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
-    """指数退避起点 1s 逐次翻倍、上限 8s（共 5 次重试）。"""
+    """指数退避 1s/2s/4s（超出档数钳制到 4s，共 5 次重试）。"""
     delays: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -275,7 +275,11 @@ def test_llm_embedder_backoff_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(EmbeddingError):
         embedder.embed(["a"])
 
-    assert delays == [1.0, 2.0, 4.0, 8.0, 8.0]
+    expected = [1.0, 2.0, 4.0, 4.0, 4.0]
+    assert len(delays) == len(expected)
+    for delay, target in zip(delays, expected, strict=True):
+        # jitter 为 0–30%，允许相应浮动。
+        assert target * 0.99 <= delay <= target * 1.31
 
 
 def test_llm_embedder_reject_includes_response_body() -> None:
