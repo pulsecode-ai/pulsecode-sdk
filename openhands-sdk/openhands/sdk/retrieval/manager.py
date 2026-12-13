@@ -200,6 +200,41 @@ class _BuildProgress:
 _BUILD_REGISTRY: dict[str, _BuildProgress] = {}
 _BUILD_REGISTRY_LOCK = threading.Lock()
 
+# 工具调用门禁的状态键（T12）：前端据此在思考折叠面板展示「增量索引更新中」。
+BUILD_GATE_STATE_KEY = "retrieval_index_gate"
+
+
+def incremental_build_in_flight(project_root: str) -> bool:
+    """该项目根的增量（非首建）构建是否仍在进行。
+
+    按项目根全局判定：同一项目根的多个会话一起等待，不搞「A 等 B 先跑」。
+    首次全量构建（first_build=True）不门禁。
+    """
+    with _BUILD_REGISTRY_LOCK:
+        progress = _BUILD_REGISTRY.get(os.path.normcase(project_root))
+    return progress is not None and not progress.first_build
+
+
+def wait_for_incremental_build(
+    project_root: str,
+    *,
+    poll_interval: float = 0.25,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """阻塞调用线程直到该项目根的增量构建结束。
+
+    构建成功/失败/被看门狗取消都会让登记项消失，因此任何终态都能解除
+    门控（故障恢复，不是超时放行）。只读全局登记、轮询而非持锁等待，
+    用户取消经 ``is_cancelled`` 立即解除。
+    """
+    key = os.path.normcase(project_root)
+    while not (is_cancelled and is_cancelled()):
+        with _BUILD_REGISTRY_LOCK:
+            progress = _BUILD_REGISTRY.get(key)
+        if progress is None or progress.first_build:
+            return
+        time.sleep(poll_interval)
+
 
 SNIPPET_SCAN_CHARS = 2000
 # 切换成功后保留的旧版本目录数（当前版本之外），便于回滚与惰性清理。

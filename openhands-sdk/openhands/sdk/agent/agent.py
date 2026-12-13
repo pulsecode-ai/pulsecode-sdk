@@ -40,6 +40,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    ConversationStateUpdateEvent,
     Event,
     MessageEditEvent,
     MessageEvent,
@@ -83,6 +84,12 @@ from openhands.sdk.observability.laminar import (
     should_enable_observability,
 )
 from openhands.sdk.observability.utils import extract_action_name
+from openhands.sdk.retrieval import ProjectRootError, resolve_project_root
+from openhands.sdk.retrieval.manager import (
+    BUILD_GATE_STATE_KEY,
+    incremental_build_in_flight,
+    wait_for_incremental_build,
+)
 from openhands.sdk.retrieval.telemetry import thinking_context
 from openhands.sdk.tool import (
     Action,
@@ -776,6 +783,39 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
 
+    def _gate_incremental_index_building(
+        self, conversation: LocalConversation, on_event: ConversationCallbackType
+    ) -> None:
+        """T12：增量索引更新期间阻塞新工具调用；首建与无索引工作区不门禁。
+
+        等待状态经 ``ConversationStateUpdateEvent``（框架事件，不进入模型
+        上下文）推给前端思考折叠面板；构建成功/失败/被取消都会解除门控。
+        """
+        try:
+            project_root = str(
+                resolve_project_root(str(conversation.workspace.working_dir)).root
+            )
+        except (ProjectRootError, OSError, ValueError):
+            return
+        if not incremental_build_in_flight(project_root):
+            return
+        on_event(
+            ConversationStateUpdateEvent(
+                key=BUILD_GATE_STATE_KEY, value={"state": "waiting"}
+            )
+        )
+        cancel_token = conversation.cancel_token
+
+        def _is_cancelled() -> bool:
+            return bool(cancel_token and cancel_token.is_cancelled)
+
+        wait_for_incremental_build(project_root, is_cancelled=_is_cancelled)
+        on_event(
+            ConversationStateUpdateEvent(
+                key=BUILD_GATE_STATE_KEY, value={"state": "resumed"}
+            )
+        )
+
     def _execute_actions(
         self,
         conversation: LocalConversation,
@@ -784,6 +824,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     ) -> None:
         """Prepare a batch, emit results, and handle finish."""
         state = conversation.state
+        self._gate_incremental_index_building(conversation, on_event)
         batch = _ActionBatch.prepare(
             action_events,
             state=state,
@@ -826,6 +867,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 await asyncio.to_thread(state.secret_registry.resolve_uncached_values)
             if sources == state.secret_registry.secret_sources:
                 break
+        # 门控等待可能是一段长睡眠：放到工作线程，避免冻结事件循环。
+        await asyncio.to_thread(
+            self._gate_incremental_index_building, conversation, on_event
+        )
         batch = await _ActionBatch.aprepare(
             action_events,
             state=state,
