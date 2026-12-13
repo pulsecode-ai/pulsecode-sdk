@@ -284,3 +284,12 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **改动**：`http-client.ts` 的 `HttpError` 构造新增第 5 个参数 `requestId: string | null = null`（纯追加、带默认值，不破坏既有 4 参调用）；fetch 路径与 Node http 路径（GET-with-body）两处抛错点都从响应头读取 `X-Request-ID` 透传，无该头时为 `null`。
 - **分支**：`feature/client-error-request-id`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：`src/__tests__/http-error.test.ts` 新增 4 用例（默认 null、带值透传、HttpClient 抛错取响应头、无头保持 null）；`npm test` **466 passed**（唯一失败 `package-import.test.ts` 的 ws 无关用例为全量并发下的加载超时 flaky，单独跑 6/6 通过、与主仓 develop 同代码通过，非本次改动引入）；prettier 通过。
+## 2026-12-13 T12：增量索引更新门禁（工具调用等待 + 不持锁）
+
+- **问题**：增量更新构建期间若允许会话照常调用检索工具，会读到半成品索引（读侧看到脏数据），且两个会话并发写索引互相破坏；此前无任何机制阻止这一点。
+- **改动**：
+  - `manager.py` 新增 `incremental_build_in_flight(project_root)`（按项目根全局判定，同一项目根多会话一致；首建 `first_build=True` 不门禁）与 `wait_for_incremental_build(project_root, poll_interval=0.25, is_cancelled=None)`（轮询登记项而非持锁等待；登记项消失或首建即返回；用户取消经 `is_cancelled` 立即解除——故障自动恢复，不是超时放行）；新增状态键 `BUILD_GATE_STATE_KEY = "retrieval_index_gate"`。
+  - `agent.py` 新增 `_gate_incremental_index_building`（resolve_project_root 失败静默放行；无增量构建直接返回；进入等待与解除各发一个 `ConversationStateUpdateEvent(key="retrieval_index_gate", value={"state": "waiting"/"resumed"})`——框架事件不进入模型上下文），在同步 `_execute_actions` 与异步 `_aexecute_actions`（`asyncio.to_thread`，避免长睡眠冻结事件循环）两个入口批级调用；持锁线程不等门控，等待放在执行入口。
+- **边界**：不设构建超时放行（失败/取消即解除）；首建不加门禁（coding 照常）；索引状态对用户完全不可见（首建期间无任何索引提示）；不新增 file_read 采集。
+- **分支**：`feature/index-incremental-gate`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `tests/sdk/retrieval/test_incremental_gate.py`（7 用例：登记检测/首建不门禁/增量阻塞至登记消失/失败释放/多会话一致等待/用户取消立即解除/等待期间不持锁无死锁）；`pytest tests/sdk/retrieval + test_index_router + test_index_service_background` **251 passed, 2 skipped**；agent 相关冒烟 16 passed；ruff check/format 与 pre-commit（含 pyright，仅剩 develop 基线 3 个既有错误）全过。
