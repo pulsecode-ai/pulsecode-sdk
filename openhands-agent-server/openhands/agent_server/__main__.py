@@ -10,7 +10,10 @@ from types import FrameType
 import uvicorn
 from uvicorn import Config
 
-from openhands.agent_server.logging_config import LOGGING_CONFIG
+from openhands.agent_server.logging_config import (
+    LOGGING_CONFIG,
+    attach_request_id_filter,
+)
 from openhands.sdk.logger import DEBUG, get_logger
 
 
@@ -350,6 +353,10 @@ def main() -> None:
 
     # Use custom LoggingServer to capture signal handling events
     server = LoggingServer(config)
+
+    # All imports (and the SDK's root-logger setup) are done; make sure
+    # request-context tags reach every record handled by the root logger.
+    attach_request_id_filter()
 
     try:
         server.run()

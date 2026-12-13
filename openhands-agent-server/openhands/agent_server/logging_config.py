@@ -5,6 +5,7 @@ from typing import Any
 
 from pythonjsonlogger.json import JsonFormatter
 
+from openhands.agent_server.middleware import RequestIDLogFilter
 from openhands.sdk.logger import ENV_JSON, ENV_LOG_LEVEL, IN_CI
 
 
@@ -45,6 +46,22 @@ class UvicornAccessJsonFormatter(JsonFormatter):
                 log_data["http.status_code"] = status_code
 
 
+def attach_request_id_filter() -> None:
+    """Attach ``RequestIDLogFilter`` to every handler on the root logger.
+
+    Agent-server module loggers propagate to the root logger configured by
+    the SDK's ``setup_logging``, so attaching the filter to its handlers
+    (rather than per-module loggers) is what makes ``[req=<id>]`` show up
+    without touching any logger call site. Idempotent; safe to call from
+    any startup path (uvicorn, Docker, PyInstaller binary) once logging
+    has been configured.
+    """
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if not any(isinstance(f, RequestIDLogFilter) for f in handler.filters):
+            handler.addFilter(RequestIDLogFilter())
+
+
 def get_uvicorn_logging_config() -> dict[str, Any]:
     """
     Generate uvicorn logging configuration that integrates with SDK's root logger.
@@ -65,6 +82,7 @@ def get_uvicorn_logging_config() -> dict[str, Any]:
         "incremental": False,
         "formatters": {},
         "handlers": {},
+        "filters": {"request_id": {"()": RequestIDLogFilter}},
         "loggers": {
             # Common logger configurations - propagate to root
             "uvicorn": {
@@ -92,6 +110,7 @@ def get_uvicorn_logging_config() -> dict[str, Any]:
             "class": "logging.StreamHandler",
             "formatter": "access_json",
             "stream": "ext://sys.stderr",
+            "filters": ["request_id"],
         }
 
         # Access logger uses dedicated JSON handler with HTTP field extraction
@@ -107,6 +126,11 @@ def get_uvicorn_logging_config() -> dict[str, Any]:
             "level": log_level,
             "propagate": True,
         }
+
+    # Uvicorn's dictConfig runs after the SDK's setup_logging has installed
+    # the root handlers, so this is the point where request-context tags
+    # reach every root-handled record (agent modules + uvicorn logs alike).
+    attach_request_id_filter()
 
     return config
 
