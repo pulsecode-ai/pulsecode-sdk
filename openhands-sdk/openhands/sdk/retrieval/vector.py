@@ -4,7 +4,8 @@
 
 - ``Embedder``：把文本批量转换为向量的协议；``NullEmbedder`` 是空实现，
   用于未配置嵌入模型时的降级；``LLMEmbedder`` 是 OpenAI 兼容 ``/embeddings``
-  接口的真实客户端（默认 bge-m3）。
+  接口的真实客户端（默认 bge-m3）；``PooledEmbedder`` 把多个独立实例放进一个
+  带动态批量、AIMD 退避与拆批重试的 worker 池，供构建期并发嵌入。
 - ``VectorIndex``：按 ``id`` 增删查的向量后端协议。
   - ``InMemoryVectorIndex``：纯 Python 的余弦相似度实现，供测试与无依赖降级。
   - ``ChromaVectorIndex``：基于 ``chromadb.PersistentClient`` 的持久化实现，
@@ -19,10 +20,16 @@ import importlib
 import logging
 import math
 import os
+import queue
+import random
+import threading
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -40,6 +47,22 @@ DEFAULT_EMBED_TIMEOUT = 10.0
 DEFAULT_EMBED_RETRIES = 5
 
 EMBEDDING_API_KEY_ENV = "SILICONFLOW_API_KEY"
+EMBEDDING_API_KEYS_ENV = "SILICONFLOW_API_KEYS"
+
+# ---- 嵌入池（T05 定稿参数）----
+EMBED_POOL_WORKERS = 2
+EMBED_BATCH_MIN = 64
+EMBED_BATCH_MAX = 128
+EMBED_TIMEOUT_SECONDS = 35.0
+EMBED_RETRY_DELAYS = (1.0, 2.0, 4.0)
+EMBED_400_RETRIES = 2
+EMBED_RETRY_AFTER_MAX_SECONDS = 35.0
+EMBED_SPLIT_MIN_BATCH = 8
+EMBED_AIMD_WINDOW = 200
+EMBED_AIMD_COOLDOWN_SECONDS = 60.0
+EMBED_AIMD_FAILURE_STREAK = 3
+EMBED_LATENCY_FAST_P95_SECONDS = 10.0
+EMBED_LATENCY_SLOW_P95_SECONDS = 20.0
 
 logger = logging.getLogger(__name__)
 
@@ -618,5 +641,277 @@ class LLMEmbedder:
 
     @staticmethod
     def _sleep_backoff(attempt: int) -> None:
-        # 指数退避：起点 1s 逐次翻倍，上限 8s，避免重试阻塞过久。
-        time.sleep(min(1.0 * 2**attempt, 8.0))
+        # 指数退避 1s/2s/4s，加 0–30% jitter，避免多实例同步重试打爆上游。
+        # attempt 超出档数（max_retries > 3）时钳制到最后一档，不越界。
+        delay = EMBED_RETRY_DELAYS[min(attempt, len(EMBED_RETRY_DELAYS) - 1)]
+        time.sleep(delay * (1.0 + random.uniform(0.0, 0.3)))
+
+
+class _BatchFailure(RuntimeError):
+    """标记一次批嵌入彻底失败（含拆批到最小粒度后仍失败）。"""
+
+
+class PooledEmbedder:
+    """多实例嵌入池：N 个独立 ``LLMEmbedder`` 实例 + 动态批量 + AIMD + 拆批重试。
+
+    与 :class:`LLMEmbedder` 协议兼容（``model_id`` / ``dimension`` / ``embed``），
+    可直接注入 ``IndexManager``。设计口径（T05 定稿）：
+
+    - 池大小 = 实例数（默认 2、单 key 退化为 1）；每个实例独占一个 worker 线程，
+      不共享 httpx 连接池，避免锁争用；
+    - ``embed(texts)`` 按当前批量（64↔128）切批入全局队列，等待全部完成后
+      **严格按输入顺序**拼接返回，批乱序完成也不允许向量错位；
+    - 单实例参数：35s 超时、3 次退避（1/2/4 + jitter）、400 独立重试 2 次、
+      ``Retry-After`` 等待上限 35s；批失败二分拆批到最小 8 条再逐条；
+    - AIMD（带护栏）：连续 3 次批级失败 → 并发降到 1 + 冷却 60s；
+      每 200 个成功批并发 +1（上限池大小）；成功批 p95 超基线 2 倍降 1 路；
+      p95 < 10s 升批量 128、> 20s 回落 64。
+
+    线程安全：``embed`` 可从多个线程并发调用；``close`` 幂等。
+    """
+
+    # Embedder 协议把 model_id/dimension 声明为可变属性成员，这里同样以
+    # 普通属性暴露（而非只读 property），保持协议结构兼容。
+    model_id: str
+    dimension: int
+
+    def __init__(self, instances: Sequence[LLMEmbedder]) -> None:
+        materialized = list(instances)
+        if not materialized:
+            raise ValueError("PooledEmbedder 至少需要一个嵌入实例")
+        first = materialized[0]
+        for instance in materialized[1:]:
+            if instance.model_id != first.model_id:
+                raise ValueError(
+                    "嵌入池实例 model_id 不一致："
+                    f"expected {first.model_id!r}, got {instance.model_id!r}"
+                )
+            if instance.dimension != first.dimension:
+                raise ValueError(
+                    "嵌入池实例 dimension 不一致："
+                    f"expected {first.dimension}, got {instance.dimension}"
+                )
+
+        self.model_id = first.model_id
+        self.dimension = first.dimension
+        self._instances = materialized
+        self._batch_size = EMBED_BATCH_MIN
+        self._workers = len(materialized)
+        self._active_workers = self._workers
+
+        self._queue: queue.Queue[
+            tuple[LLMEmbedder, list[str], Future[list[list[float]]]]
+        ] = queue.Queue()
+        self._aimd_lock = Lock()
+        self._recent_latencies: deque[float] = deque(maxlen=EMBED_AIMD_WINDOW)
+        self._success_since_scale = 0
+        self._consecutive_failures = 0
+        self._cooldown_until = 0.0
+        self._closed = False
+        self._stop = threading.Event()
+        self._pick_counter = 0
+        self._worker_slot = 0
+        self._threads = [
+            Thread(
+                target=self._worker_loop,
+                args=(instance, index),
+                name=f"embed-pool-{index}",
+                daemon=True,
+            )
+            for index, instance in enumerate(materialized)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        """批量嵌入并严格按输入顺序返回向量。
+
+        Raises:
+            EmbeddingError: 任一文本在拆批到最小粒度后仍失败（调用方按文件
+                粒度兜底时，不应让整轮构建作废）。
+        """
+        items = list(texts)
+        if not items:
+            return []
+
+        batch_size = self._current_batch_size()
+        futures: list[Future[list[list[float]]]] = []
+        for start in range(0, len(items), batch_size):
+            batch = items[start : start + batch_size]
+            future: Future[list[list[float]]] = Future()
+            self._queue.put((self._pick_instance(), batch, future))
+            futures.append(future)
+
+        vectors: list[list[float]] = []
+        for future in futures:
+            vectors.extend(future.result())
+        return vectors
+
+    def close(self) -> None:
+        """停止 worker 并关闭全部实例；重复调用安全。"""
+        with self._aimd_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout=5.0)
+        for instance in self._instances:
+            try:
+                instance.close()
+            except Exception as exc:  # noqa: BLE001 - 关闭尽力而为
+                logger.warning("嵌入实例关闭失败：error=%s", exc)
+
+    # ------------------------------------------------------------------
+    # 内部调度
+    # ------------------------------------------------------------------
+    def _pick_instance(self) -> LLMEmbedder:
+        """轮转选择实例：把连续大任务摊到不同 key，避免单 key 限流。"""
+        with self._aimd_lock:
+            index = self._pick_counter
+            self._pick_counter = (index + 1) % self._workers
+            return self._instances[index]
+
+    def _worker_loop(self, instance: LLMEmbedder, slot: int) -> None:
+        self._worker_slot = slot
+        while not self._stop.is_set():
+            if not self._worker_is_active():
+                time.sleep(0.1)
+                continue
+            try:
+                _, batch, future = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                future.set_result(self._embed_resilient(instance, batch))
+            except _BatchFailure as exc:
+                future.set_exception(EmbeddingError(str(exc)))
+            except Exception as exc:  # noqa: BLE001 - 批级异常统一封装
+                future.set_exception(EmbeddingError(str(exc)))
+            finally:
+                self._queue.task_done()
+
+    def _embed_resilient(
+        self, instance: LLMEmbedder, batch: list[str]
+    ) -> list[list[float]]:
+        """带拆批重试的批嵌入：失败二分到最小 8 条，再逐条。
+
+        拆批在同一 worker 内递归执行（不回队等待其它线程），避免所有
+        worker 都被嵌套 future 阻塞后队列饿死导致死锁。
+        """
+        try:
+            started = time.monotonic()
+            vectors = instance.embed(batch)
+        except EmbeddingError as exc:
+            self._note_failure()
+            if len(batch) <= EMBED_SPLIT_MIN_BATCH:
+                raise _BatchFailure(str(exc)) from exc
+            mid = len(batch) // 2
+            left = self._embed_resilient(instance, batch[:mid])
+            right = self._embed_resilient(instance, batch[mid:])
+            return left + right
+        self._note_success(time.monotonic() - started)
+        return vectors
+
+    # ------------------------------------------------------------------
+    # AIMD（带护栏）
+    # ------------------------------------------------------------------
+    def _note_success(self, latency: float) -> None:
+        with self._aimd_lock:
+            self._recent_latencies.append(latency)
+            self._success_since_scale += 1
+            self._consecutive_failures = 0
+            if len(self._recent_latencies) >= EMBED_AIMD_WINDOW:
+                p95 = _percentile(self._recent_latencies, 0.95)
+                if p95 < EMBED_LATENCY_FAST_P95_SECONDS:
+                    self._batch_size = EMBED_BATCH_MAX
+                elif p95 > EMBED_LATENCY_SLOW_P95_SECONDS:
+                    self._batch_size = EMBED_BATCH_MIN
+                self._maybe_scale_up_locked()
+
+    def _note_failure(self) -> None:
+        with self._aimd_lock:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= EMBED_AIMD_FAILURE_STREAK:
+                self._consecutive_failures = 0
+                self._active_workers = 1
+                self._cooldown_until = time.monotonic() + EMBED_AIMD_COOLDOWN_SECONDS
+                logger.warning(
+                    "嵌入池连续失败，降并发到 1 并冷却 %ds",
+                    int(EMBED_AIMD_COOLDOWN_SECONDS),
+                )
+
+    def _maybe_scale_up_locked(self) -> None:
+        """每 200 个成功批并发 +1（上限池大小）；冷却期内不恢复。"""
+        if self._active_workers >= self._workers:
+            return
+        if time.monotonic() < self._cooldown_until:
+            return
+        if self._success_since_scale >= EMBED_AIMD_WINDOW:
+            self._active_workers += 1
+            self._success_since_scale = 0
+            logger.info("嵌入池恢复并发：active=%d", self._active_workers)
+
+    def _worker_is_active(self) -> bool:
+        with self._aimd_lock:
+            if self._closed:
+                return False
+            return self._worker_slot < self._active_workers
+
+    def _current_batch_size(self) -> int:
+        with self._aimd_lock:
+            return self._batch_size
+
+
+def _percentile(values: Sequence[float], ratio: float) -> float:
+    """最近 N 个样本的分位数（线性插值）。"""
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    position = (len(ordered) - 1) * ratio
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def build_pooled_embedder(
+    *,
+    model: str = DEFAULT_EMBEDDING_MODEL,
+    base_url: str = DEFAULT_EMBEDDING_BASE_URL,
+    dimension: int = DEFAULT_EMBEDDING_DIM,
+) -> PooledEmbedder:
+    """按环境构造嵌入池。
+
+    Key 来源：``SILICONFLOW_API_KEYS``（逗号分隔）优先，为空时回退
+    ``SILICONFLOW_API_KEY``；池大小 = ``min(2, key 数)``，单 key 时退化为
+    1 个 worker（串行，不报错）。密钥只读环境变量，不落文件、不入日志。
+    """
+    raw = os.environ.get(EMBEDDING_API_KEYS_ENV, "")
+    keys = [key.strip() for key in raw.split(",") if key.strip()]
+    if not keys:
+        fallback = os.environ.get(EMBEDDING_API_KEY_ENV, "").strip()
+        if fallback:
+            keys = [fallback]
+    if not keys:
+        raise EmbeddingError(
+            "embedding API key is missing: set "
+            f"{EMBEDDING_API_KEYS_ENV} or {EMBEDDING_API_KEY_ENV}"
+        )
+
+    pool_keys = keys[:EMBED_POOL_WORKERS]
+    instances = [
+        LLMEmbedder(
+            model=model,
+            base_url=base_url,
+            api_key=key,
+            dimension=dimension,
+            batch_size=EMBED_BATCH_MAX,
+            timeout=EMBED_TIMEOUT_SECONDS,
+            max_retries=len(EMBED_RETRY_DELAYS),
+        )
+        for key in pool_keys
+    ]
+    return PooledEmbedder(instances)

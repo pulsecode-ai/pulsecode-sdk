@@ -90,10 +90,10 @@ from openhands.sdk.retrieval.telemetry import get_telemetry, now_iso
 from openhands.sdk.retrieval.vector import (
     DEFAULT_DIMENSION,
     Embedder,
-    LLMEmbedder,
     NullEmbedder,
     VectorHit,
     VectorIndex,
+    build_pooled_embedder,
     build_vector_index,
 )
 
@@ -2474,8 +2474,12 @@ _SHARED_MANAGERS_LOCK = threading.Lock()
 
 
 def _build_default_embedder() -> Embedder:
-    """按环境构造真实向量嵌入器；缺配置直接抛错，绝不降级为 NullEmbedder。"""
-    return LLMEmbedder(model=_DEFAULT_EMBEDDING_MODEL)
+    """按环境构造真实向量嵌入器；缺配置直接抛错，绝不降级为 NullEmbedder。
+
+    多 key（``SILICONFLOW_API_KEYS``）时返回 2 worker 的嵌入池，单 key 退化为
+    串行单实例；嵌入并发的收益由 :class:`PooledEmbedder` 的批队列承载。
+    """
+    return build_pooled_embedder()
 
 
 def open_shared_manager(
