@@ -74,7 +74,13 @@ export class HttpError extends Error {
     public status: number,
     public statusText: string,
     public response?: unknown,
-    message?: string
+    message?: string,
+    /**
+     * The `X-Request-ID` response header when the server sent one, so a
+     * failed call can be correlated with the server logs; `null` when the
+     * server sent none.
+     */
+    public requestId: string | null = null
   ) {
     super(message || `HTTP ${status}: ${statusText}`);
     this.name = 'HttpError';
@@ -279,7 +285,8 @@ export class HttpClient {
           response.status,
           response.statusText,
           errorContent,
-          `HTTP request failed (${response.status} ${response.statusText}): ${JSON.stringify(errorContent)}`
+          `HTTP request failed (${response.status} ${response.statusText}): ${JSON.stringify(errorContent)}`,
+          response.headers.get('X-Request-ID') ?? null
         );
       }
 
@@ -383,7 +390,8 @@ export class HttpClient {
                   status,
                   statusText,
                   errorContent,
-                  `HTTP request failed (${status} ${statusText}): ${JSON.stringify(errorContent)}`
+                  `HTTP request failed (${status} ${statusText}): ${JSON.stringify(errorContent)}`,
+                  responseHeaders['x-request-id'] ?? null
                 )
               );
               return;
