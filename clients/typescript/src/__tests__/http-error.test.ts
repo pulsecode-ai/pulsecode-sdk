@@ -242,11 +242,78 @@ describe('isHttpError', () => {
   });
 
   it('keeps the brand non-enumerable, so a spread copy is not an HttpError', () => {
-    const error = new HttpError(404, 'Not Found', { detail: 'Not Found' });
+    const error = new HttpError(404, 'Not Found', { detail: 'Not Found' }, undefined, 'req-1');
     const brand = Symbol.for('@openhands/typescript-client/HttpError');
 
     expect(Object.prototype.propertyIsEnumerable.call(error, brand)).toBe(false);
-    expect(Object.keys(error).sort()).toEqual(['name', 'response', 'status', 'statusText']);
+    expect(Object.keys(error).sort()).toEqual([
+      'name',
+      'requestId',
+      'response',
+      'status',
+      'statusText',
+    ]);
     expect(isHttpError({ ...error })).toBe(false);
+  });
+});
+
+describe('HttpError.requestId', () => {
+  it('is null unless the caller passes one', () => {
+    expect(new HttpError(404, 'Not Found', { detail: 'Not Found' }).requestId).toBeNull();
+  });
+
+  it('carries the request id it was constructed with', () => {
+    expect(
+      new HttpError(500, 'Internal Server Error', { detail: 'boom' }, undefined, '0123abcd')
+        .requestId
+    ).toBe('0123abcd');
+  });
+
+  it('is taken from the X-Request-ID response header when HttpClient throws', async () => {
+    const body = { detail: 'Internal Server Error' };
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify(body), {
+          status: 500,
+          statusText: 'Internal Server Error',
+          headers: {
+            'content-type': 'application/json',
+            'X-Request-ID': '0123abcd',
+          },
+        })
+    ) as typeof fetch;
+
+    try {
+      const client = new HttpClient({ baseUrl: 'http://example.com' });
+      const error = await client.post('/api/something', {}).catch((e: unknown) => e);
+
+      expect(isHttpError(error)).toBe(true);
+      expect((error as HttpError).requestId).toBe('0123abcd');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('stays null when the server answers without the header', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ detail: 'gone' }), {
+          status: 404,
+          statusText: 'Not Found',
+          headers: { 'content-type': 'application/json' },
+        })
+    ) as typeof fetch;
+
+    try {
+      const client = new HttpClient({ baseUrl: 'http://example.com' });
+      const error = await client.get('/api/something').catch((e: unknown) => e);
+
+      expect(isHttpError(error)).toBe(true);
+      expect((error as HttpError).requestId).toBeNull();
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });

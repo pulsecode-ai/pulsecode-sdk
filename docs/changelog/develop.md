@@ -278,3 +278,9 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
   - 顺手修复：`test_index_router` 的 IndexStatus key 集合断言补齐 T07 三个新字段（develop 既有红项）。
 - **分支**：`feature/request-id-tracing`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `tests/agent_server/test_request_id_tracing.py`（10 用例：成功/404/500 响应头、16 位 hex、error_id 与头一致、外部 id 回显、日志 `[req=]` 追加与去重、上下文外静默、CORS 预检、expose_headers、WS 透传、并发 id 唯一）；`test_request_id_tracing + test_cors` **52 passed**、`test_index_router` **10 passed**；ruff check/format 全过。
+## 2026-12-13 T10 前端配套：TS client `HttpError` 携带 `X-Request-ID`
+
+- **问题**：T10 已在服务端全路由回写 `X-Request-ID`，但 `clients/typescript` 的 `HttpError` 只带 `status/statusText/response`，响应头被丢弃，前端拿到错误对象后无法把展示与后端日志关联。
+- **改动**：`http-client.ts` 的 `HttpError` 构造新增第 5 个参数 `requestId: string | null = null`（纯追加、带默认值，不破坏既有 4 参调用）；fetch 路径与 Node http 路径（GET-with-body）两处抛错点都从响应头读取 `X-Request-ID` 透传，无该头时为 `null`。
+- **分支**：`feature/client-error-request-id`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：`src/__tests__/http-error.test.ts` 新增 4 用例（默认 null、带值透传、HttpClient 抛错取响应头、无头保持 null）；`npm test` **466 passed**（唯一失败 `package-import.test.ts` 的 ws 无关用例为全量并发下的加载超时 flaky，单独跑 6/6 通过、与主仓 develop 同代码通过，非本次改动引入）；prettier 通过。
