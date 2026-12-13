@@ -267,3 +267,14 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
   - `_build_status_light` / `_building_status` / `_build_status` 三个快照构造点统一在 `_vector_retry_lock` 保护下读状态并透出。
 - **分支**：`feature/index-vector-failure-status`（从 `develop` 拉出，`--no-ff` 合回）。
 - **验收**：新增 `tests/sdk/retrieval/test_index_vector_failure_status.py`（4 用例：失败可见、补嵌归零、attempts 递增、默认值兼容）；`pytest tests/sdk/retrieval` **227 passed, 2 skipped**；ruff check/format 全过。
+## 2026-12-13 T10：请求级 Request ID（全路由贯穿）
+
+- **问题**：此前只有未捕获 500 带 `error_id`，成功请求无任何请求 id，排障只能靠时间戳猜，多 worker/高并发下无法把前端操作、路由日志、索引/检索日志串起来。
+- **改动**：
+  - `middleware.py` 新增纯 ASGI `RequestIDMiddleware`：读 `X-Request-ID`（无则生成 `uuid4().hex[:16]`），ContextVar 绑定请求上下文，响应头回写（原地改 header list，流式响应不缓冲）；WS scope 透传不受影响。
+  - `AgentServerApp.build_middleware_stack` 把中间件作为 CORSDispatcher 最外层（含 CORS 预检在内的所有响应都带 id）；`LocalhostCORSMiddleware` `expose_headers` 放行该头。
+  - `RequestIDLogFilter` 从 ContextVar 读 id 自动追加 `[req=<id>]`，不改任何 logger 调用点；`attach_request_id_filter()` 挂 root handlers + uvicorn dictConfig filters，覆盖 CLI/uvicorn/Docker/PyInstaller 路径。
+  - 未捕获异常 `error_id` 复用请求 id（无请求上下文回退 uuid），错误体 id 与响应头一致（原 32 位 uuid 改为 16 位请求 id）。
+  - 顺手修复：`test_index_router` 的 IndexStatus key 集合断言补齐 T07 三个新字段（develop 既有红项）。
+- **分支**：`feature/request-id-tracing`（从 `develop` 拉出，`--no-ff` 合回）。
+- **验收**：新增 `tests/agent_server/test_request_id_tracing.py`（10 用例：成功/404/500 响应头、16 位 hex、error_id 与头一致、外部 id 回显、日志 `[req=]` 追加与去重、上下文外静默、CORS 预检、expose_headers、WS 透传、并发 id 唯一）；`test_request_id_tracing + test_cors` **52 passed**、`test_index_router` **10 passed**；ruff check/format 全过。
