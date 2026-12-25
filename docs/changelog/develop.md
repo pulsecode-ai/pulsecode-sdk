@@ -326,3 +326,11 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **测试**：新增 `tests/sdk/retrieval/test_index_pipeline.py`（2 用例：慢向量通道重叠计时 + 向量失败隔离）；`test_index_watchdog.py` 的 `_HangingEmbedder` 注入适配新进度语义；`test_manager.py` 门控构建测试 `files_indexed` 期望从 `>=1` 改为 `>=0`（双通道完成语义）。
 - **分支**：`feature/index-parallel-channels`（SDK，--no-ff 合回 develop）。
 - **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py -q` **266 passed, 2 skipped**；`ruff check/format --check` 通过；`pre-commit`（含 pyright 0 errors）全过。
+
+## 2026-12-25 ensure 快路径变更探测移出索引锁（增量「卡死」根治）
+
+- **问题**：A/B 实测（OpenClaw 5 万文件）暴露 `ensure()` 快扫在持锁状态下做全量枚举 + 逐文件打开内容探测（`_read_probe`），Windows 上受杀软/文件锁影响单次 open 可阻塞数十秒以上，锁内 >75s 实锤（faulthandler 栈）；期间所有 `code_search` 5 秒超时报 index busy，表现为「增量更新卡死、检索全程不可用」。
+- **改动**：`file_enum.py` 的 `enumerate_files` 新增 `stat_only=True`（只做 stat 过滤，跳过内容探测；探测放行的二进制在建索引阶段被 `_classify` 拒绝，不污染索引）；`manager.py` 的 `ensure()` 重构——无重建需求时在**锁外**做 stat-only 枚举 + `_differs_from_records`（新抽取的纯只读比对）比对，无变更直接返回 status、**全程不进 `_guard()`**；有变更才进锁内走 `_ensure_index`。`_probe_changes` 同步改走 stat_only。
+- **测试**：新增 `tests/sdk/retrieval/test_ensure_fast_path.py` 三条回归——①无变更时 monkeypatch `_guard` 进锁即抛错、ensure 仍成功（旧代码必失败）；②快扫发现差异走锁内更新、新文件可检索；③stat_only 放行二进制且 `skipped` 无 `binary` 键。
+- **分支**：`fix/ensure-probe-outside-guard`（commit `c5bbef3db`，--no-ff 合回 develop）。
+- **验收**：`pytest tests/sdk/retrieval/test_ensure_fast_path.py test_file_enum.py test_manager.py` **44 passed**；`ruff check/format`、pre-commit（含 pyright）全过；检索套件 248 passed（唯一失败为 `test_pooled_embedder` 时序 flaky，单跑 13 全过，develop 同样偶发，非本次回归）。
