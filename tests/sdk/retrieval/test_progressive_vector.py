@@ -1,10 +1,10 @@
 """T09 渐进可用：向量阶段预算耗尽后索引先行 ready、后台补嵌收敛。
 
 验收映射：
-- 默认（不设预算）行为与既往完全一致：慢嵌入也全部嵌完，零回归护栏；
-- 设预算后：本地通道（词法+图）完成即 ready，超预算文件记入补嵌清单，
-  词法检索不受影响；
-- 补嵌清单经后台重试填充后向量缺失清零。
+- 默认（600s 下限）下小项目不受影响：慢嵌入也全部嵌完，零回归护栏；
+- 覆盖率达标（50%）且下限已过后：本地通道（词法+图）完成即 ready，
+  延后文件记入补嵌清单，词法检索不受影响；
+- 补嵌分批执行且不设轮次上限，清单最终清零。
 """
 
 import json
@@ -114,7 +114,7 @@ def test_budget_cutoff_keeps_lexical_ready_and_defers_vectors(repo: Path) -> Non
         repo,
         vector_backend="memory",
         embedder=embedder,
-        vector_stage_budget_s=0.5,
+        progressive_min_seconds=0.5,
     )
     try:
         status = instance.ensure()
@@ -147,7 +147,7 @@ def test_deferred_vectors_filled_by_retry(repo: Path) -> None:
         repo,
         vector_backend="memory",
         embedder=embedder,
-        vector_stage_budget_s=0.5,
+        progressive_min_seconds=0.5,
     )
     try:
         status = instance.ensure()
@@ -163,5 +163,66 @@ def test_deferred_vectors_filled_by_retry(repo: Path) -> None:
         # 词法检索仍正常。
         hits = instance.search("betaneedle")
         assert hits.results != []
+    finally:
+        instance.close()
+
+
+def test_large_deferred_set_filled_in_batches(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """延后文件超过单批大小时分批补嵌，最终全部清零。"""
+    from openhands.sdk.retrieval import manager as manager_module
+
+    # 8 文件：2 个在飞被正常嵌入，覆盖率达 50%（4 个）后切断 → 4 个延后。
+    files = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta"]
+    for name in files[2:]:
+        (repo / f"{name}.py").write_text(
+            f'"""{name.title()} module."""\n\n\ndef {name}_function() -> str:\n'
+            f'    return "{name}needle"\n',
+            encoding="utf-8",
+        )
+    _git(repo, "add", *(f"{n}.py" for n in files))
+    _git(repo, "commit", "-m", "more")
+
+    monkeypatch.setattr(manager_module, "_REEMBED_BATCH_SIZE", 2)
+    embedder = _SlowEmbedder()
+    instance = IndexManager.open(
+        repo,
+        vector_backend="memory",
+        embedder=embedder,
+        progressive_min_seconds=0.5,
+    )
+    try:
+        status = instance.ensure()
+
+        assert status.state == "ready"
+        assert status.files_indexed == 8
+        assert status.vector_failed_count == 4
+        assert embedder.calls == 4
+
+        instance._embedder = _FastEmbedder()
+        instance._retry_vector_failures()
+
+        status = instance.status()
+        assert status.vector_failed_count == 0
+        assert not instance._vector_failures
+    finally:
+        instance.close()
+
+
+def test_retry_scheduling_never_gives_up(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """退避轮次超过既有序列后仍继续调度（用最长间隔循环），不放弃剩余文件。"""
+    instance = IndexManager.open(repo, vector_backend="memory")
+    try:
+        instance._vector_failures.add("alpha.py")
+        instance._vector_retry_attempts = 99
+        instance._schedule_vector_retry()
+
+        timer = instance._vector_retry_timer
+        assert timer is not None
+        assert timer.interval == 600.0
+        timer.cancel()
     finally:
         instance.close()

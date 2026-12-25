@@ -138,7 +138,11 @@ def _command_excerpt(command: str | None, limit: int = 120) -> str:
 LOCK_TIMEOUT_SECONDS = 30.0
 # 单文件嵌入失败后的补嵌重试退避（秒）；最多重试 len(delays) 轮。
 _VECTOR_RETRY_DELAYS = (60.0, 180.0, 600.0)
-_VECTOR_BUDGET_ENV = "OH_RETRIEVAL_VECTOR_BUDGET_S"
+# T09 渐进可用：已嵌入文件覆盖率达到该比例（且本地通道完成、向量阶段运行
+# 至少 ``_progressive_min_seconds``）即先行 ready，剩余文件后台补嵌。
+_VECTOR_COVERAGE_THRESHOLD = 0.5
+# 后台补嵌分批大小：每批独立取锁，批间释放，避免大批补嵌长时间持锁拖死检索。
+_REEMBED_BATCH_SIZE = 500
 # 构建进度 checkpoint：按项目规模自适应，避免小项目承担无谓落盘开销。
 _CHECKPOINT_SMALL_LIMIT = 500
 _CHECKPOINT_MEDIUM_LIMIT = 5000
@@ -453,6 +457,7 @@ class _PipelineState(TypedDict):
     local: int
     announced: int
     vector_done: set[str]
+    vector_inflight: int
 
 
 class _Cancelled(Exception):
@@ -533,7 +538,7 @@ class IndexManager:
         embedding_model: str | None,
         embedding_dim: int | None,
         gitignore: GitignoreStatus,
-        vector_stage_budget_s: float | None = None,
+        progressive_min_seconds: float = 600.0,
     ) -> None:
         self._working_dir = Path(working_dir).resolve()
         self._project_root = project_root
@@ -582,10 +587,10 @@ class IndexManager:
         self._vector_retry_lock = threading.Lock()
         # 向量通道多 worker 共享的待补嵌计数与 chunk id 映射（T11）。
         self._vector_channel_lock = threading.Lock()
-        # T09 渐进可用：向量阶段预算。``None`` 关闭（默认，行为与既往完全
-        # 一致）；>0 时本地通道（词法+图）全部完成后向量阶段超过预算即停止
-        # 嵌入，剩余文件记入补嵌清单由后台重试填充，索引先行 ready。
-        self._vector_stage_budget_s = vector_stage_budget_s
+        # T09 渐进可用：本地通道（词法+图）全部完成、向量阶段至少运行
+        # ``_progressive_min_seconds`` 且已嵌入覆盖率达标（默认 50%）时，
+        # 停止嵌入先行 ready，剩余文件由后台分批补嵌收敛。
+        self._progressive_min_seconds = progressive_min_seconds
         self._vector_cutoff_event = threading.Event()
         self._vector_retry_path = paths.root / "vector-retry.json"
         self._load_vector_failures()
@@ -611,15 +616,15 @@ class IndexManager:
         vector_backend: Literal["auto", "memory", "chroma"] = "auto",
         embedding_model: str | None = None,
         embedding_dim: int | None = None,
-        vector_stage_budget_s: float | None = None,
+        progressive_min_seconds: float = 600.0,
     ) -> "IndexManager":
         """解析项目根、准备索引布局并打开全部通道。
 
         Args:
-            vector_stage_budget_s: T09 渐进可用的向量阶段预算（秒）。``None``
-                （默认）关闭渐进可用，构建行为与既往完全一致；>0 时本地通道
-                （词法+图）全部完成后向量阶段超过预算即停止嵌入，剩余文件记
-                入补嵌清单由后台重试填充，索引先行 ready。
+            progressive_min_seconds: T09 渐进可用的最短向量阶段时长（秒）。
+                本地通道（词法+图）全部完成、向量阶段运行至少该时长且已
+                嵌入覆盖率达到 ``_VECTOR_COVERAGE_THRESHOLD``（50%）时，
+                停止嵌入先行 ready，剩余文件由后台分批补嵌收敛。
 
         Raises:
             ProjectRootError: 项目根不可解析或忽略规则无法生效。
@@ -644,7 +649,7 @@ class IndexManager:
             embedding_model=embedding_model,
             embedding_dim=embedding_dim,
             gitignore=gitignore,
-            vector_stage_budget_s=vector_stage_budget_s,
+            progressive_min_seconds=progressive_min_seconds,
         )
 
     def __enter__(self) -> "IndexManager":
@@ -958,6 +963,7 @@ class IndexManager:
             "local": 0,
             "announced": 0,
             "vector_done": set(),
+            "vector_inflight": 0,
         }
         pipeline_lock = threading.Lock()
         vector_enabled = self._vector_available()
@@ -1122,19 +1128,35 @@ class IndexManager:
                 self._raise_if_cancelled()
 
                 if (
-                    self._vector_stage_budget_s is not None
-                    and local_done.is_set()
+                    local_done.is_set()
                     and not self._vector_cutoff_event.is_set()
                     and time.monotonic() - vector_stage_started
-                    >= self._vector_stage_budget_s
+                    >= self._progressive_min_seconds
                 ):
-                    # T09 渐进可用：本地通道（词法+图）已全部完成，向量阶段
-                    # 超过预算——停止嵌入，剩余文件交后台补嵌，索引先行 ready。
-                    self._vector_cutoff_event.set()
-                    logger.info(
-                        "向量阶段预算耗尽，剩余文件延后补嵌：budget=%.0fs",
-                        self._vector_stage_budget_s,
-                    )
+                    # T09 渐进可用：本地通道（词法+图）已全部完成、向量阶段
+                    # 至少运行了 ``_progressive_min_seconds``，且「已嵌入+在飞」
+                    # 覆盖率达到阈值——停止嵌入，剩余文件交后台补嵌，索引
+                    # 先行 ready。按「实测嵌入进度」而非预估耗时切断，不受
+                    # chunk 密度/并发数/上游限流影响；在飞文件已开始嵌入、
+                    # 必然完成，计入覆盖判据保证切断时机确定（无竞速窗口）。
+                    with pipeline_lock:
+                        vector_done_now = pipeline_state["vector_done"]
+                        inflight = pipeline_state["vector_inflight"]
+                    vector_total = counts["added"] + counts["modified"]
+                    covered = len(vector_done_now) + inflight
+                    if (
+                        vector_total > 0
+                        and covered >= _VECTOR_COVERAGE_THRESHOLD * vector_total
+                    ):
+                        self._vector_cutoff_event.set()
+                        logger.info(
+                            "向量阶段达到渐进可用覆盖阈值，剩余文件延后补嵌："
+                            "done=%d inflight=%d total=%d min_seconds=%.0f",
+                            len(vector_done_now),
+                            inflight,
+                            vector_total,
+                            self._progressive_min_seconds,
+                        )
 
                 if (
                     checkpoint is not None
@@ -1454,20 +1476,25 @@ class IndexManager:
                             ids = self._chunk_ids_by_path.pop(job.relpath, None)
                         if ids:
                             bundle.vector.delete(sorted(ids))
-                    elif self._vector_cutoff_event.is_set():
-                        # T09 渐进可用：预算耗尽后不再嵌入，延后补嵌；计入
-                        # vector_done 让前缀落盘包含其词法/图数据（延后文件
-                        # 视为已完成文件，与既有单文件失败路径语义一致）。
-                        self._mark_vector_failure(
-                            job.relpath, error="deferred: vector stage budget"
-                        )
-                        with lock:
-                            state["vector_done"].add(job.relpath)
-                        self._announce_pipeline_progress(
-                            applied, state, lock, vector_enabled
-                        )
                     else:
-                        self._upsert_vectors(bundle, job.relpath, job.chunks)
+                        # 领取即计入在飞：切断判据用「完成+在飞」对齐阈值，
+                        # 避免 worker 完成当前文件后立刻领走下一批导致切不断。
+                        with lock:
+                            state["vector_inflight"] += 1
+                        try:
+                            if self._vector_cutoff_event.is_set():
+                                # T09 渐进可用：覆盖率达标后不再嵌入，延后
+                                # 补嵌；计入 vector_done 让前缀落盘包含其
+                                # 词法/图数据（与既有单文件失败路径语义一致）。
+                                self._mark_vector_failure(
+                                    job.relpath,
+                                    error="deferred: progressive coverage",
+                                )
+                            else:
+                                self._upsert_vectors(bundle, job.relpath, job.chunks)
+                        finally:
+                            with lock:
+                                state["vector_inflight"] -= 1
                     with lock:
                         state["vector_done"].add(job.relpath)
                     self._announce_pipeline_progress(
@@ -1614,20 +1641,16 @@ class IndexManager:
                 self._last_vector_error = None
 
     def _schedule_vector_retry(self) -> None:
-        """构建结束后为失败文件调度补嵌重试（有限次数、递增退避）。"""
+        """构建结束后为失败文件调度补嵌重试（递增退避、循环使用、不设上限）。"""
         with self._vector_retry_lock:
             if self._closed or not self._vector_failures:
                 return
             if self._vector_retry_timer is not None:
                 return
             attempt = self._vector_retry_attempts
-            if attempt >= len(_VECTOR_RETRY_DELAYS):
-                logger.warning(
-                    "向量补嵌重试已达上限，放弃剩余文件：count=%d",
-                    len(self._vector_failures),
-                )
-                return
-            delay = _VECTOR_RETRY_DELAYS[attempt]
+            # 退避序列用尽后固定用最长间隔循环，绝不放弃剩余文件——大项目
+            # 的补嵌量可能远超三个轮次。
+            delay = _VECTOR_RETRY_DELAYS[min(attempt, len(_VECTOR_RETRY_DELAYS) - 1)]
             timer = threading.Timer(delay, self._retry_vector_failures)
             timer.daemon = True
             self._vector_retry_timer = timer
@@ -1654,27 +1677,40 @@ class IndexManager:
         except Exception as exc:  # noqa: BLE001 - 构建忙/网络异常都稍后再试
             logger.warning("向量补嵌重试失败：error=%s", exc)
         self._save_vector_failures()
-        if attempt < len(_VECTOR_RETRY_DELAYS):
+        with self._vector_retry_lock:
+            still_pending = bool(self._vector_failures) and not self._closed
+        if still_pending:
             self._schedule_vector_retry()
 
     def _reembed_paths(self, relpaths: Sequence[str]) -> None:
-        """强制重新嵌入指定文件。
+        """强制重新嵌入指定文件（分批取锁，批间释放，避免长时间持锁）。
 
         不能用 ``update()``：其哈希 diff 会把这些「内容未变、只是上次嵌入失败」
-        的文件判为 SKIP，永远不会重新嵌入。
+        的文件判为 SKIP，永远不会重新嵌入。锁竞争失败时立即返回，剩余文件
+        交给下一轮补嵌定时器。
         """
-        with self._guard():
-            self._require_open()
-            for relpath in relpaths:
-                if self._cancel_event.is_set():
-                    return
-                try:
-                    text = self._read_text(relpath)
-                except Exception as exc:  # noqa: BLE001 - 单文件失败继续下一个
-                    logger.warning("补嵌读取失败：relpath=%s error=%s", relpath, exc)
-                    continue
-                chunks = chunk_file(relpath, text)
-                self._upsert_vectors(self._bundle, relpath, chunks)
+        for start in range(0, len(relpaths), _REEMBED_BATCH_SIZE):
+            batch = relpaths[start : start + _REEMBED_BATCH_SIZE]
+            try:
+                with self._guard():
+                    self._require_open()
+                    for relpath in batch:
+                        if self._cancel_event.is_set():
+                            return
+                        try:
+                            text = self._read_text(relpath)
+                        except Exception as exc:  # noqa: BLE001 - 单文件失败继续
+                            logger.warning(
+                                "补嵌读取失败：relpath=%s error=%s",
+                                relpath,
+                                exc,
+                            )
+                            continue
+                        chunks = chunk_file(relpath, text)
+                        self._upsert_vectors(self._bundle, relpath, chunks)
+            except Exception as exc:  # noqa: BLE001 - 撞锁等失败交下一轮
+                logger.warning("补嵌批次未完成（剩余交下一轮重试）：error=%s", exc)
+                return
 
     def _should_checkpoint(
         self, processed: int, every: int | None, last: float
@@ -2968,22 +3004,6 @@ def _build_default_embedder() -> Embedder:
     return build_pooled_embedder()
 
 
-def _vector_stage_budget_from_env() -> float | None:
-    """读环境变量 ``OH_RETRIEVAL_VECTOR_BUDGET_S``（T09 渐进可用，秒）。
-
-    未设置/非法/非正数一律返回 ``None``（关闭渐进可用，行为与既往一致）。
-    """
-    raw = os.environ.get(_VECTOR_BUDGET_ENV, "").strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("无效的 %s=%r，忽略渐进可用预算", _VECTOR_BUDGET_ENV, raw)
-        return None
-    return value if value > 0 else None
-
-
 def open_shared_manager(
     working_dir: str | Path,
     *,
@@ -3014,7 +3034,6 @@ def open_shared_manager(
         embedder=_build_default_embedder(),
         vector_backend="chroma",
         embedding_model=_DEFAULT_EMBEDDING_MODEL,
-        vector_stage_budget_s=_vector_stage_budget_from_env(),
     )
     with _SHARED_MANAGERS_LOCK:
         existing = _SHARED_MANAGERS.get(key)
