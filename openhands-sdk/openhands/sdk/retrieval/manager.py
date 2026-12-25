@@ -667,7 +667,12 @@ class IndexManager:
     # ensure / update
     # ------------------------------------------------------------------
     def ensure(self) -> IndexStatus:
-        """确保索引可用：首次/版本漂移全量重建，否则轻量快扫后返回状态。"""
+        """确保索引可用：首次/版本漂移全量重建，否则轻量快扫后返回状态。
+
+        快路径（无重建需求且无变更）全程不取构建锁：变更探测是纯 stat
+        只读操作，若像旧实现那样持锁做全量枚举+逐文件内容探测，大项目上
+        动辄分钟级，期间所有 ``code_search`` 都会 5 秒超时报 index busy。
+        """
         started_at = now_iso()
         started = time.perf_counter()
         status: IndexStatus | None = None
@@ -675,38 +680,51 @@ class IndexManager:
         result: UpdateResult | None = None
         rebuilt = False
         enumeration: EnumerationResult | None = None
-        with self._guard():
-            self._require_open()
-            manifest = load_manifest(self._manifest_path)
-            action = needs_rebuild(
-                manifest,
-                project_root=self._project_root.root,
-                embedding_model=self._embedding_model_name(),
-                embedding_dim=self._embedding_dim_name(),
-            )
-            try:
-                result, enumeration, rebuilt = self._ensure_index(manifest, action)
-                self._last_error = None
-            except _Cancelled as exc:
-                # 看门狗协作式中止：保留进度供续建，状态转为 error 而非 building。
-                enumeration = None
-                self._last_error = str(exc) or "索引构建已被看门狗中止"
-                error = self._last_error
-                logger.warning(
-                    "ensure 已被看门狗中止：root=%s reason=%s",
-                    self._project_root.root,
-                    self._last_error,
+        self._require_open()
+        manifest = load_manifest(self._manifest_path)
+        action = needs_rebuild(
+            manifest,
+            project_root=self._project_root.root,
+            embedding_model=self._embedding_model_name(),
+            embedding_dim=self._embedding_dim_name(),
+        )
+        if action is RebuildAction.NONE and not self._backend_lost_data(manifest):
+            enumeration = enumerate_files(self._project_root, stat_only=True)
+            if not self._differs_from_records(enumeration):
+                status = self._build_status(enumeration)
+        if status is None:
+            with self._guard():
+                self._require_open()
+                manifest = load_manifest(self._manifest_path)
+                action = needs_rebuild(
+                    manifest,
+                    project_root=self._project_root.root,
+                    embedding_model=self._embedding_model_name(),
+                    embedding_dim=self._embedding_dim_name(),
                 )
-            except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
-                enumeration = None
-                self._last_error = str(exc)
-                error = self._last_error
-                logger.exception("ensure 失败：root=%s", self._project_root.root)
-            status = (
-                self._build_status(enumeration)
-                if enumeration is not None
-                else self._build_status_light()
-            )
+                try:
+                    result, enumeration, rebuilt = self._ensure_index(manifest, action)
+                    self._last_error = None
+                except _Cancelled as exc:
+                    # 看门狗协作式中止：保留进度供续建，状态转为 error 而非 building。
+                    enumeration = None
+                    self._last_error = str(exc) or "索引构建已被看门狗中止"
+                    error = self._last_error
+                    logger.warning(
+                        "ensure 已被看门狗中止：root=%s reason=%s",
+                        self._project_root.root,
+                        self._last_error,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 状态需要捕获任意失败
+                    enumeration = None
+                    self._last_error = str(exc)
+                    error = self._last_error
+                    logger.exception("ensure 失败：root=%s", self._project_root.root)
+                status = (
+                    self._build_status(enumeration)
+                    if enumeration is not None
+                    else self._build_status_light()
+                )
         recorded = _should_record_index_maintenance(
             error=error, rebuilt=rebuilt, result=result
         )
@@ -2797,7 +2815,11 @@ class IndexManager:
 
     def _probe_changes(self) -> bool:
         """只读 stat 的轻量快扫：是否与清单存在任何差异。"""
-        enumeration = enumerate_files(self._project_root)
+        enumeration = enumerate_files(self._project_root, stat_only=True)
+        return self._differs_from_records(enumeration)
+
+    def _differs_from_records(self, enumeration: EnumerationResult) -> bool:
+        """把 stat 枚举结果与 ``filelist`` 记录逐条比对（纯只读）。"""
         records = self._bundle.fh.load()
         seen: set[str] = set()
         for candidate in enumeration.files:
