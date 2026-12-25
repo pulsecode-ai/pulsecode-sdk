@@ -343,3 +343,12 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **测试**：新增 `tests/sdk/retrieval/test_progressive_vector.py` 三条——①默认全嵌入护栏（慢嵌入 4 文件恰好 4 次调用、无补嵌清单）；②预算切断（embed 调用 4→2、先行 ready、词法可用、清单落盘）；③补嵌收敛（快嵌入重试后 `vector_failed_count` 归零）。
 - **分支**：`feature/index-progressive-vector`（commit `4ac4ce6c2`，--no-ff 合回 develop）。
 - **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py` **272 passed, 2 skipped**；ruff check/format、pre-commit（含 pyright）全过。
+
+## 2026-12-25 T09 修订：切断判据改实测覆盖率 + 后台补嵌分批不设上限
+
+- **修正动机**：首版按固定时间预算（600s）切断向量阶段，但每文件嵌入成本随 chunk 密度/并发浮动 5 倍以上（1000 文件合成仓 0.18s/chunk；5 万文件版 ~0.38s/chunk 且单 key 串行实测 ~20h；现 OpenClaw 3000 文件 0.28s/文件）——任何「文件数 × 固定秒数」公式都不可靠。
+- **切断判据改为实测覆盖**：`已嵌入+在飞 ≥ 50% × 待嵌入文件数` 且向量阶段至少运行 600s（小项目保护）即停止嵌入先行 ready。按流水线 `vector_done`+`vector_inflight` 实测进度切断，自校准，chunk 密度/并发/限流自动被吸收；在飞计入判据消除 worker 领取下一批的竞速窗口。参数更名 `vector_stage_budget_s` → `progressive_min_seconds`（默认 600s），**移除 `OH_RETRIEVAL_VECTOR_BUDGET_S` 环境变量**，渐进可用默认启用。
+- **后台补嵌加固**：`_reembed_paths` 分批（500/批）取锁、批间释放、撞锁让路交下一轮（不再单轮持锁数小时）；`_schedule_vector_retry` 取消 3 轮放弃上限，退避序列用尽后循环使用最长间隔直到清单清零。
+- **测试**：`test_progressive_vector.py` 扩至 5 条——默认护栏（600s 下限不触发）/ 切断（embed 4→2、先行 ready、词法可用）/ 补嵌收敛 / 大批量延后分批补嵌清零（8 文件、批=2）/ 退避超序列仍继续调度（interval=600）。
+- **分支**：`feature/index-progressive-coverage`（commit `327a148cc`，--no-ff 合回 develop）。
+- **验收**：检索套件+索引端点+后台服务 **274 passed, 2 skipped**；ruff check/format、pre-commit（含 pyright）全过。
