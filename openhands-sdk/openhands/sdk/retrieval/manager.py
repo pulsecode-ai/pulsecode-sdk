@@ -138,6 +138,7 @@ def _command_excerpt(command: str | None, limit: int = 120) -> str:
 LOCK_TIMEOUT_SECONDS = 30.0
 # 单文件嵌入失败后的补嵌重试退避（秒）；最多重试 len(delays) 轮。
 _VECTOR_RETRY_DELAYS = (60.0, 180.0, 600.0)
+_VECTOR_BUDGET_ENV = "OH_RETRIEVAL_VECTOR_BUDGET_S"
 # 构建进度 checkpoint：按项目规模自适应，避免小项目承担无谓落盘开销。
 _CHECKPOINT_SMALL_LIMIT = 500
 _CHECKPOINT_MEDIUM_LIMIT = 5000
@@ -532,6 +533,7 @@ class IndexManager:
         embedding_model: str | None,
         embedding_dim: int | None,
         gitignore: GitignoreStatus,
+        vector_stage_budget_s: float | None = None,
     ) -> None:
         self._working_dir = Path(working_dir).resolve()
         self._project_root = project_root
@@ -580,6 +582,11 @@ class IndexManager:
         self._vector_retry_lock = threading.Lock()
         # 向量通道多 worker 共享的待补嵌计数与 chunk id 映射（T11）。
         self._vector_channel_lock = threading.Lock()
+        # T09 渐进可用：向量阶段预算。``None`` 关闭（默认，行为与既往完全
+        # 一致）；>0 时本地通道（词法+图）全部完成后向量阶段超过预算即停止
+        # 嵌入，剩余文件记入补嵌清单由后台重试填充，索引先行 ready。
+        self._vector_stage_budget_s = vector_stage_budget_s
+        self._vector_cutoff_event = threading.Event()
         self._vector_retry_path = paths.root / "vector-retry.json"
         self._load_vector_failures()
         self._chunk_ids_by_path: dict[str, set[str]] = {}
@@ -604,8 +611,15 @@ class IndexManager:
         vector_backend: Literal["auto", "memory", "chroma"] = "auto",
         embedding_model: str | None = None,
         embedding_dim: int | None = None,
+        vector_stage_budget_s: float | None = None,
     ) -> "IndexManager":
         """解析项目根、准备索引布局并打开全部通道。
+
+        Args:
+            vector_stage_budget_s: T09 渐进可用的向量阶段预算（秒）。``None``
+                （默认）关闭渐进可用，构建行为与既往完全一致；>0 时本地通道
+                （词法+图）全部完成后向量阶段超过预算即停止嵌入，剩余文件记
+                入补嵌清单由后台重试填充，索引先行 ready。
 
         Raises:
             ProjectRootError: 项目根不可解析或忽略规则无法生效。
@@ -630,6 +644,7 @@ class IndexManager:
             embedding_model=embedding_model,
             embedding_dim=embedding_dim,
             gitignore=gitignore,
+            vector_stage_budget_s=vector_stage_budget_s,
         )
 
     def __enter__(self) -> "IndexManager":
@@ -982,6 +997,7 @@ class IndexManager:
             )
             for index in range(_VECTOR_PIPELINE_WORKERS)
         ]
+        self._vector_cutoff_event.clear()
         local_thread.start()
         if vector_enabled:
             for thread in vector_threads:
@@ -989,6 +1005,7 @@ class IndexManager:
         else:
             vector_done.set()
         self._set_build_phase("embedding")
+        vector_stage_started = time.monotonic()
         try:
             for change in changes:
                 self._raise_if_cancelled()
@@ -1103,6 +1120,21 @@ class IndexManager:
             last_drain_checkpoint = time.monotonic()
             while not (local_done.is_set() and vector_done.is_set()):
                 self._raise_if_cancelled()
+
+                if (
+                    self._vector_stage_budget_s is not None
+                    and local_done.is_set()
+                    and not self._vector_cutoff_event.is_set()
+                    and time.monotonic() - vector_stage_started
+                    >= self._vector_stage_budget_s
+                ):
+                    # T09 渐进可用：本地通道（词法+图）已全部完成，向量阶段
+                    # 超过预算——停止嵌入，剩余文件交后台补嵌，索引先行 ready。
+                    self._vector_cutoff_event.set()
+                    logger.info(
+                        "向量阶段预算耗尽，剩余文件延后补嵌：budget=%.0fs",
+                        self._vector_stage_budget_s,
+                    )
 
                 if (
                     checkpoint is not None
@@ -1422,6 +1454,18 @@ class IndexManager:
                             ids = self._chunk_ids_by_path.pop(job.relpath, None)
                         if ids:
                             bundle.vector.delete(sorted(ids))
+                    elif self._vector_cutoff_event.is_set():
+                        # T09 渐进可用：预算耗尽后不再嵌入，延后补嵌；计入
+                        # vector_done 让前缀落盘包含其词法/图数据（延后文件
+                        # 视为已完成文件，与既有单文件失败路径语义一致）。
+                        self._mark_vector_failure(
+                            job.relpath, error="deferred: vector stage budget"
+                        )
+                        with lock:
+                            state["vector_done"].add(job.relpath)
+                        self._announce_pipeline_progress(
+                            applied, state, lock, vector_enabled
+                        )
                     else:
                         self._upsert_vectors(bundle, job.relpath, job.chunks)
                     with lock:
@@ -2924,6 +2968,22 @@ def _build_default_embedder() -> Embedder:
     return build_pooled_embedder()
 
 
+def _vector_stage_budget_from_env() -> float | None:
+    """读环境变量 ``OH_RETRIEVAL_VECTOR_BUDGET_S``（T09 渐进可用，秒）。
+
+    未设置/非法/非正数一律返回 ``None``（关闭渐进可用，行为与既往一致）。
+    """
+    raw = os.environ.get(_VECTOR_BUDGET_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("无效的 %s=%r，忽略渐进可用预算", _VECTOR_BUDGET_ENV, raw)
+        return None
+    return value if value > 0 else None
+
+
 def open_shared_manager(
     working_dir: str | Path,
     *,
@@ -2954,6 +3014,7 @@ def open_shared_manager(
         embedder=_build_default_embedder(),
         vector_backend="chroma",
         embedding_model=_DEFAULT_EMBEDDING_MODEL,
+        vector_stage_budget_s=_vector_stage_budget_from_env(),
     )
     with _SHARED_MANAGERS_LOCK:
         existing = _SHARED_MANAGERS.get(key)

@@ -334,3 +334,12 @@ LITELLM_LOCAL_MODEL_COST_MAP=True OPENHANDS_SUPPRESS_BANNER=1 \
 - **测试**：新增 `tests/sdk/retrieval/test_ensure_fast_path.py` 三条回归——①无变更时 monkeypatch `_guard` 进锁即抛错、ensure 仍成功（旧代码必失败）；②快扫发现差异走锁内更新、新文件可检索；③stat_only 放行二进制且 `skipped` 无 `binary` 键。
 - **分支**：`fix/ensure-probe-outside-guard`（commit `c5bbef3db`，--no-ff 合回 develop）。
 - **验收**：`pytest tests/sdk/retrieval/test_ensure_fast_path.py test_file_enum.py test_manager.py` **44 passed**；`ruff check/format`、pre-commit（含 pyright）全过；检索套件 248 passed（唯一失败为 `test_pooled_embedder` 时序 flaky，单跑 13 全过，develop 同样偶发，非本次回归）。
+
+## 2026-12-25 T09 渐进可用：向量阶段预算耗尽后索引先行 ready
+
+- **问题**：大项目首建时长主要由远程 embedding 决定，词法+图早已建完也要等向量追平才能 ready，期间检索完全不可用。
+- **改动**：`IndexManager.open` 新增 `vector_stage_budget_s`（默认 `None`=关闭，行为与既往完全一致）；设预算后本地通道（词法+图）全部完成且向量阶段超预算时，向量 worker 停止嵌入——剩余文件记入 `vector-retry.json`（`error=deferred: vector stage budget`）并计入 `vector_done` 让前缀落盘包含其词法/图数据，构建提前收尾、索引先行 ready；后台按既有 60/180/600s 退避补嵌，补完 `vector_failed_count` 归零。生产链路经 `OH_RETRIEVAL_VECTOR_BUDGET_S` 环境变量启用。
+- **契约零变化**：延后文件复用既有补嵌清单与 `vector_failed_count` 语义（T07 前端「N 个文件向量待补嵌」直接可见），不新增状态字段、不改 `channels`/CSV。
+- **测试**：新增 `tests/sdk/retrieval/test_progressive_vector.py` 三条——①默认全嵌入护栏（慢嵌入 4 文件恰好 4 次调用、无补嵌清单）；②预算切断（embed 调用 4→2、先行 ready、词法可用、清单落盘）；③补嵌收敛（快嵌入重试后 `vector_failed_count` 归零）。
+- **分支**：`feature/index-progressive-vector`（commit `4ac4ce6c2`，--no-ff 合回 develop）。
+- **验收**：`pytest tests/sdk/retrieval tests/agent_server/test_index_router.py tests/agent_server/test_index_service_background.py` **272 passed, 2 skipped**；ruff check/format、pre-commit（含 pyright）全过。
