@@ -79,13 +79,20 @@ class EnumerationResult:
 
 
 def enumerate_files(
-    project_root: ProjectRoot, *, max_files: int = DEFAULT_MAX_FILES
+    project_root: ProjectRoot,
+    *,
+    max_files: int = DEFAULT_MAX_FILES,
+    stat_only: bool = False,
 ) -> EnumerationResult:
     """枚举 ``project_root`` 下的候选文件并按内置规则过滤。
 
     Args:
         project_root: 已解析的项目根，``workdir`` 为实际枚举起点。
         max_files: 通过过滤后的候选上限；超出时按 ``relpath`` 升序截断。
+        stat_only: 只做 stat 过滤（大小/敏感/硬排除），跳过二进制内容探测。
+            变更探测专用：纯 stat 不会逐文件打开内容，规避 Windows 上
+            杀软/文件锁导致的打开阻塞；探测放行的二进制文件会在真正
+            建索引阶段被 ``_classify`` 拒绝，不会污染索引。
 
     Raises:
         ValueError: ``max_files`` 为负数。
@@ -117,7 +124,7 @@ def enumerate_files(
             continue
         if _is_hard_excluded(relpath):
             continue
-        candidate = _classify(path, relpath, skipped)
+        candidate = _classify(path, relpath, skipped, stat_only=stat_only)
         if candidate is not None:
             collected.append(candidate)
 
@@ -259,7 +266,11 @@ def _is_sensitive(name: str) -> bool:
 
 
 def _classify(
-    path: Path, relpath: str, skipped: dict[str, int]
+    path: Path,
+    relpath: str,
+    skipped: dict[str, int],
+    *,
+    stat_only: bool = False,
 ) -> CandidateFile | None:
     """按固定顺序过滤单个候选，命中时计数并返回 ``None``。"""
     try:
@@ -281,13 +292,14 @@ def _classify(
         _bump(skipped, "too_large")
         return None
 
-    probe = _read_probe(path)
-    if probe is None:
-        _bump(skipped, "missing")
-        return None
-    if b"\x00" in probe:
-        _bump(skipped, "binary")
-        return None
+    if not stat_only:
+        probe = _read_probe(path)
+        if probe is None:
+            _bump(skipped, "missing")
+            return None
+        if b"\x00" in probe:
+            _bump(skipped, "binary")
+            return None
 
     return CandidateFile(
         relpath=relpath,
