@@ -882,23 +882,27 @@ def build_pooled_embedder(
     model: str = DEFAULT_EMBEDDING_MODEL,
     base_url: str = DEFAULT_EMBEDDING_BASE_URL,
     dimension: int = DEFAULT_EMBEDDING_DIM,
+    api_key: str | None = None,
 ) -> PooledEmbedder:
     """按环境构造嵌入池。
 
-    Key 来源：``SILICONFLOW_API_KEYS``（逗号分隔）优先，为空时回退
-    ``SILICONFLOW_API_KEY``；池大小 = ``min(2, key 数)``，单 key 时退化为
-    1 个 worker（串行，不报错）。密钥只读环境变量，不落文件、不入日志。
+    Key 来源优先级：显式 ``api_key`` 参数 > ``SILICONFLOW_API_KEYS``（逗号
+    分隔）> ``SILICONFLOW_API_KEY``；池大小 = ``min(2, key 数)``，单 key 时
+    退化为 1 个 worker（串行，不报错）。密钥不落文件、不入日志。
     """
-    raw = os.environ.get(EMBEDDING_API_KEYS_ENV, "")
-    keys = [key.strip() for key in raw.split(",") if key.strip()]
-    if not keys:
-        fallback = os.environ.get(EMBEDDING_API_KEY_ENV, "").strip()
-        if fallback:
-            keys = [fallback]
+    if api_key and api_key.strip():
+        keys = [api_key.strip()]
+    else:
+        raw = os.environ.get(EMBEDDING_API_KEYS_ENV, "")
+        keys = [key.strip() for key in raw.split(",") if key.strip()]
+        if not keys:
+            fallback = os.environ.get(EMBEDDING_API_KEY_ENV, "").strip()
+            if fallback:
+                keys = [fallback]
     if not keys:
         raise EmbeddingError(
-            "embedding API key is missing: set "
-            f"{EMBEDDING_API_KEYS_ENV} or {EMBEDDING_API_KEY_ENV}"
+            "embedding API key is not configured: set the embedding API key "
+            f"in settings, or {EMBEDDING_API_KEYS_ENV} / {EMBEDDING_API_KEY_ENV}"
         )
 
     pool_keys = keys[:EMBED_POOL_WORKERS]

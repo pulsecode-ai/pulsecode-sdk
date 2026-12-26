@@ -95,6 +95,7 @@ class SettingsUpdatePayload(TypedDict, total=False):
     active_profile: str | None
     active_agent_profile_id: str | None
     active_meta_profile: str | None
+    embedding_api_key: str | None
 
 
 def _deep_merge(
@@ -210,6 +211,15 @@ class PersistedSettings(BaseModel):
             "openhands.agent_server.experimental_features for the known features."
         ),
     )
+    embedding_api_key: Annotated[SecretStr | None, SecretField()] = Field(
+        default=None,
+        description=(
+            "Embedding API key for the code-index vector channel "
+            "(BAAI/bge-m3 via the embedding provider). Stored encrypted; "
+            "a blank value clears it. When unset, the retrieval stack falls "
+            "back to the SILICONFLOW_API_KEY(S) environment variables."
+        ),
+    )
     misc_settings: dict[str, Any] = Field(
         default_factory=dict,
         description=(
@@ -238,12 +248,12 @@ class PersistedSettings(BaseModel):
     def has_any_secret(self) -> bool:
         """Check if these settings contain any secret value anywhere.
 
-        Broader than ``llm_api_key_is_set``: walks the whole ``agent_settings``
-        tree (MCP server env/headers, ``critic_api_key``, provider creds,
-        ``agent_context.secrets``, ...) rather than checking a fixed field
-        list, so it stays correct as new secret-bearing fields are added.
+        Broader than ``llm_api_key_is_set``: walks the whole settings model
+        (agent settings tree, ``embedding_api_key``, ...) rather than checking
+        a fixed field list, so it stays correct as new secret-bearing fields
+        are added.
         """
-        return _contains_secret_value(self.agent_settings)
+        return _contains_secret_value(self)
 
     def update(
         self,
@@ -343,6 +353,18 @@ class PersistedSettings(BaseModel):
             # Update active_meta_profile if explicitly provided (incl. None)
             if "active_meta_profile" in payload:
                 self._apply_active_meta_profile(payload["active_meta_profile"])
+
+            # Embedding key for the retrieval vector channel (incl. None/blank
+            # to clear). Kept as a plain SecretStr here; the SecretField
+            # serializer encrypts it on persistence and the loader decrypts it.
+            if "embedding_api_key" in payload:
+                raw = payload["embedding_api_key"]
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    self.embedding_api_key = None
+                elif isinstance(raw, SecretStr):
+                    self.embedding_api_key = raw
+                else:
+                    self.embedding_api_key = SecretStr(raw)
 
             # Enforce the invariant even when only ``agent_settings`` changed:
             # switching to an agent variant that cannot attach the routing tool

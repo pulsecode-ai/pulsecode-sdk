@@ -343,3 +343,23 @@ def test_llm_embedder_400_exhausts_retries() -> None:
     with pytest.raises(EmbeddingError):
         embedder.embed(["hello"])
     assert calls["n"] == 3
+
+
+def test_build_pooled_embedder_explicit_key_overrides_multi_key_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式 api_key 优先于环境变量：env 给多 key（2 worker），显式单 key 池退化为 1。"""
+    monkeypatch.setenv("SILICONFLOW_API_KEYS", "env-key-1,env-key-2")
+
+    pool = vector_module.build_pooled_embedder(api_key="explicit-key")
+    assert len(pool._instances) == 1
+
+
+def test_build_pooled_embedder_blank_explicit_key_falls_back_to_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式 api_key 为空白时不遮蔽 env：回退环境变量构造成功。"""
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "env-key-1")
+
+    pool = vector_module.build_pooled_embedder(api_key="   ")
+    assert len(pool._instances) == 1
