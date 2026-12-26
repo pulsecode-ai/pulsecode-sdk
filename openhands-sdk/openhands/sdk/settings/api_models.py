@@ -172,6 +172,13 @@ class SettingsResponse(BaseModel):
         default=None,
         description="Name of the currently active meta-profile, if one is selected.",
     )
+    embedding_api_key_is_set: bool = Field(
+        default=False,
+        description=(
+            "Whether an embedding API key for the code-index vector channel "
+            "is configured in settings."
+        ),
+    )
     misc_settings: dict[str, Any] = Field(default_factory=dict)
 
     def get_agent_settings(self) -> AgentSettingsConfig:

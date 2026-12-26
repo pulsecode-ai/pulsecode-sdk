@@ -2994,20 +2994,49 @@ _TRIGGERS_ENV = "PULSECODE_RETRIEVAL_TRIGGERS"
 _SHARED_MANAGERS: dict[str, "IndexManager"] = {}
 _SHARED_MANAGERS_LOCK = threading.Lock()
 
+# 进程级共享嵌入 key：agent-server 在设置加载/更新时写入，供所有
+# open_shared_manager 调用点（REST 索引服务、会话触发器、code_search 工具）
+# 统一取用。优先级：显式参数 > 此全局值 > 环境变量。
+_SHARED_EMBEDDING_API_KEY: str | None = None
+_SHARED_EMBEDDING_API_KEY_LOCK = threading.Lock()
 
-def _build_default_embedder() -> Embedder:
+
+def set_shared_embedding_api_key(api_key: str | None) -> None:
+    """设置进程级共享嵌入 key；key 变化时关闭已缓存的共享管理器。
+
+    供 agent-server 在设置加载/更新后调用。key 为空/空白视作未配置。
+    """
+    global _SHARED_EMBEDDING_API_KEY
+    normalized = api_key.strip() if api_key and api_key.strip() else None
+    with _SHARED_EMBEDDING_API_KEY_LOCK:
+        changed = normalized != _SHARED_EMBEDDING_API_KEY
+        _SHARED_EMBEDDING_API_KEY = normalized
+    if changed:
+        close_shared_managers()
+
+
+def _effective_shared_embedding_api_key() -> str | None:
+    with _SHARED_EMBEDDING_API_KEY_LOCK:
+        return _SHARED_EMBEDDING_API_KEY
+
+
+def _build_default_embedder(api_key: str | None = None) -> Embedder:
     """按环境构造真实向量嵌入器；缺配置直接抛错，绝不降级为 NullEmbedder。
 
     多 key（``SILICONFLOW_API_KEYS``）时返回 2 worker 的嵌入池，单 key 退化为
     串行单实例；嵌入并发的收益由 :class:`PooledEmbedder` 的批队列承载。
+    key 来源优先级：显式参数 > 进程级共享值（界面设置）> 环境变量。
     """
-    return build_pooled_embedder()
+    return build_pooled_embedder(
+        api_key=api_key or _effective_shared_embedding_api_key()
+    )
 
 
 def open_shared_manager(
     working_dir: str | Path,
     *,
     registered_workspaces: Sequence[str | Path] | None = None,
+    embedding_api_key: str | None = None,
 ) -> "IndexManager":
     """按项目根复用 :class:`IndexManager`。
 
@@ -3018,6 +3047,9 @@ def open_shared_manager(
         working_dir: 会话工作目录。
         registered_workspaces: 非 Git 目录的项目白名单，透传给
             :meth:`IndexManager.open` 与项目根解析。
+        embedding_api_key: 显式注入的嵌入 API key；缺失时依次回退进程级
+            共享值（界面设置）与 ``SILICONFLOW_API_KEY(S)`` 环境变量，均缺失
+            则抛 :class:`EmbeddingError`。
     """
 
     resolved = Path(working_dir).resolve()
@@ -3031,7 +3063,7 @@ def open_shared_manager(
     candidate = IndexManager.open(
         resolved,
         registered_workspaces=registered_workspaces,
-        embedder=_build_default_embedder(),
+        embedder=_build_default_embedder(embedding_api_key),
         vector_backend="chroma",
         embedding_model=_DEFAULT_EMBEDDING_MODEL,
     )
@@ -3272,4 +3304,5 @@ __all__ = [
     "UpdateResult",
     "close_shared_managers",
     "open_shared_manager",
+    "set_shared_embedding_api_key",
 ]

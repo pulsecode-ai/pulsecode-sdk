@@ -3,7 +3,7 @@ from functools import lru_cache
 from typing import cast
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from openhands.agent_server._secrets_exposure import (
     build_expose_context,
@@ -45,6 +45,7 @@ from openhands.sdk.llm.meta_profile_store import (
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile_store import AgentProfileStore
+from openhands.sdk.retrieval.manager import set_shared_embedding_api_key
 from openhands.sdk.settings import (
     ConversationSettings,
     SecretCreateRequest,
@@ -113,6 +114,22 @@ async def get_conversation_settings_schema() -> SettingsSchema:
 # ── Settings CRUD Endpoints ──────────────────────────────────────────────
 
 
+def _sync_shared_embedding_key(settings: PersistedSettings | None) -> None:
+    """Push the persisted embedding key into the SDK's shared slot.
+
+    The retrieval stack (REST index service, session triggers, the
+    ``code_search`` tool) all open managers through ``open_shared_manager``,
+    which reads this process-wide value. Called after settings loads and
+    updates so a key change takes effect without restarting the server.
+    """
+    raw = settings.embedding_api_key if settings is not None else None
+    if raw is None:
+        set_shared_embedding_api_key(None)
+        return
+    value = raw.get_secret_value() if isinstance(raw, SecretStr) else str(raw)
+    set_shared_embedding_api_key(value)
+
+
 def _validate_secret_name(name: str) -> None:
     """Validate secret name format.
 
@@ -170,6 +187,7 @@ async def get_settings(
     """
     expose_mode = parse_expose_secrets_header(request)
     settings = await run_store(store.load) or PersistedSettings()
+    _sync_shared_embedding_key(settings)
 
     # Audit log all settings access for security visibility
     # Use WARNING level for plaintext mode to highlight security-sensitive operations
@@ -197,6 +215,7 @@ async def get_settings(
             active_profile=settings.active_profile,
             active_agent_profile_id=settings.active_agent_profile_id,
             active_meta_profile=settings.active_meta_profile,
+            embedding_api_key_is_set=settings.embedding_api_key is not None,
             misc_settings=settings.misc_settings,
         )
 
@@ -366,6 +385,7 @@ def _apply_settings_update(
     client_host = request.client.host if request.client else "unknown"
     try:
         settings = store.update(apply_update)
+        _sync_shared_embedding_key(settings)
         # Audit log: settings modified
         logger.info(
             "Settings updated",
