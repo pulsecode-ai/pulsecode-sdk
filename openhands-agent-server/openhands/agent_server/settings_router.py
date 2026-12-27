@@ -273,13 +273,15 @@ def update_settings(
         update_data["active_agent_profile_id"] = payload.active_agent_profile_id
     if "active_meta_profile" in payload.model_fields_set:
         update_data["active_meta_profile"] = payload.active_meta_profile
+    if "embedding_api_key" in payload.model_fields_set:
+        update_data["embedding_api_key"] = payload.embedding_api_key
     if not update_data:
         # No updates provided - this is a client error
         raise Invalid(
             "At least one of agent_settings_diff, "
             "conversation_settings_diff, misc_settings_diff, "
-            "active_profile, active_agent_profile_id, or active_meta_profile "
-            "must be provided"
+            "active_profile, active_agent_profile_id, active_meta_profile, "
+            "or embedding_api_key must be provided"
         )
 
     _require_pointer_targets(stores, update_data)

@@ -233,6 +233,13 @@ class SettingsUpdateRequest(BaseModel):
         pattern=PROFILE_NAME_PATTERN,
         description="Name of the active meta-profile to persist; null clears it.",
     )
+    embedding_api_key: str | None = Field(
+        default=None,
+        description=(
+            "Embedding API key for the code-index vector channel to persist "
+            "(stored encrypted server-side); null clears the stored key."
+        ),
+    )
 
 
 # ── Secrets API Models ────────────────────────────────────────────────────
