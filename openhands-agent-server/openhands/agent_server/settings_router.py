@@ -438,6 +438,7 @@ def _apply_settings_update(
         active_profile=settings.active_profile,
         active_agent_profile_id=settings.active_agent_profile_id,
         active_meta_profile=settings.active_meta_profile,
+        embedding_api_key_is_set=settings.embedding_api_key is not None,
         misc_settings=settings.misc_settings,
     )
 
